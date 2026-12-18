@@ -79,10 +79,11 @@ Convert one SPC to a Furnace module (the default output format):
 build/spc2vgm song.spc -o converted/song.fur
 ```
 
-Fur output uses standard tracker notes where possible by default, with each
-sample's tuning calibrated from the pitches assigned to it. Use `--fur-notes
-raw` to emit raw DSP pitch notes instead (for exact non-semitone pitches or when
-preferring direct register values):
+Fur output uses standard tracker notes by default, with each sample's tuning
+calibrated from the pitches assigned to it. Any remaining fine pitch offset is
+written with Furnace's `E5xx` pitch effect on the note cell (normally no effect
+is needed when the pitch matches a semitone exactly). Use `--fur-notes raw` to
+emit raw DSP pitch notes instead (for direct register values):
 ```sh
 build/spc2vgm song.spc -o converted/song-raw.fur --fur-notes raw
 ```
@@ -308,10 +309,15 @@ Use `--playback SECONDS` to limit the debug render duration.
   frame timing). SPC captures do not include DSP sample positions or echo RAM
   history, so voices active at capture restart from the start of their sample;
   runtime `ESA` relocations and FLG soft-reset/mute bits are not represented.
-- Furnace notes use standard tracker note values by default. Each sample's
-  center rate is calibrated from the pitches assigned to it, and notes too far
-  from a semitone fall back to raw DSP pitch. Use `--fur-notes raw` (or the web
-  "Raw pitch" Fur notes option) to force raw DSP pitches for every note.
+- Furnace notes use standard tracker note values with `E5xx` fine pitch offsets
+  by default. Each sample's center rate is calibrated from the pitches assigned
+  to it; a note cell whose eight effect columns are already occupied falls back
+  to a raw DSP pitch note. Use `--fur-notes raw` (or the web "Raw pitch" Fur
+  notes option) to force raw DSP pitches for every note.
+- SNES instrument envelopes are captured into instruments at key-on. Fast
+  gain-silence writes (direct gain 0 or gain decrease rates 24–31) become
+  tracker note-offs; other runtime gain-mode changes restore the instrument
+  envelope on same-instrument retriggers so they do not cut subsequent notes.
 - VGM output approximates SNES DSP behavior through OPL4.
 - SNES echo and FIR filtering cannot be reproduced exactly by OPL4.
 - Echo uses stereo `EVOL`, `EDL`, feedback, echo-write-disable state, and a

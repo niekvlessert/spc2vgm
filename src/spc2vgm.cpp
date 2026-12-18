@@ -1067,21 +1067,22 @@ static void convert_fur(const fs::path& in, const fs::path& out, const Options& 
 	};
 	std::array<bool, 8> sounding{}, initial_direct{}, legato{}, env_state_valid{};
 	std::array<uint8_t, 8> last_envx{};
-	std::array<int, 8> last_pitch{}, emitted_pan_l{}, emitted_pan_r{};
+	std::array<int, 8> last_pitch{}, emitted_pan_l{}, emitted_pan_r{}, last_note_ins{};
+	last_note_ins.fill(-1);
 	std::array<uint8_t, 8> emitted_invert{}, emitted_fir{};
 	std::array<bool, 8> emitted_noise{}, emitted_echo_bit{}, emitted_mod{};
 	std::array<FurEnvState, 8> cur_env{};
-	struct FurNormalNoteRef { FurCell* cell; int sample; };
+	struct FurNormalNoteRef { FurCell* cell; int sample; int channel; int64_t row; uint32_t pitch; };
 	std::array<int, 8> voice_sample{};
 	voice_sample.fill(-1);
 	std::vector<FurNormalNoteRef> normal_note_refs;
 	std::map<int, std::vector<uint32_t>> normal_pitches;
-	auto emit_note_cell = [&](FurCell& cell, uint32_t pitch, int sample_idx) {
+	auto emit_note_cell = [&](FurCell& cell, uint32_t pitch, int sample_idx, int channel, int64_t row) {
 		cell.note = FurNoteKind::Raw;
 		cell.rawFreq = pitch;
-		if (opt.fur_notes == FurNoteMode::Normal) {
-			normal_note_refs.push_back({&cell, sample_idx});
-			if (sample_idx >= 0) normal_pitches[sample_idx].push_back(pitch);
+		if (opt.fur_notes == FurNoteMode::Normal && sample_idx >= 0) {
+			normal_note_refs.push_back({&cell, sample_idx, channel, row, pitch});
+			normal_pitches[sample_idx].push_back(pitch);
 		}
 	};
 	bool emitted_echo_on = false;
@@ -1128,6 +1129,69 @@ static void convert_fur(const fs::path& in, const fs::path& out, const Options& 
 		std::array<std::map<uint8_t, uint8_t>, 8> row_fx;
 		auto set_local = [&](int v, uint8_t code, uint8_t value) {
 			if (v >= 0 && v < 8) row_fx[v][code] = value;
+		};
+		auto env_from_regs = [&](int v) -> FurEnvState {
+			const uint8_t adsr1 = regs[v * 16 + 5], adsr2 = regs[v * 16 + 6], gain_reg = regs[v * 16 + 7];
+			FurEnvState target;
+			target.a = adsr1 & 15;
+			target.d = (adsr1 >> 4) & 7;
+			target.s = (adsr2 >> 5) & 7;
+			target.r = adsr2 & 31;
+			if (adsr1 & 0x80) {
+				target.useEnv = true;
+				target.gainMode = 0;
+				target.gain = 127;
+			} else {
+				target.useEnv = false;
+				const uint8_t g = gain_reg;
+				if (!(g & 0x80)) {
+					target.gainMode = 0;
+					target.gain = g & 0x7f;
+				} else {
+					const uint8_t m = (g >> 5) & 3;
+					target.gainMode = m == 0 ? 4 : m == 1 ? 5 : m == 2 ? 6 : 7;
+					target.gain = g & 0x1f;
+				}
+			}
+			return target;
+		};
+		auto apply_env_target = [&](int v, const FurEnvState& target) {
+			if (target.useEnv) {
+				const bool entering = !env_state_valid[v] || !cur_env[v].useEnv;
+				if (entering) {
+					set_local(v, 0x15, 0x00);
+					if (!env_state_valid[v]) {
+						set_local(v, 0x20, target.a);
+						set_local(v, 0x21, target.d);
+						set_local(v, 0x22, target.s);
+						set_local(v, 0x23, target.r);
+					} else {
+						if (cur_env[v].a != target.a) set_local(v, 0x20, target.a);
+						if (cur_env[v].d != target.d) set_local(v, 0x21, target.d);
+						if (cur_env[v].s != target.s) set_local(v, 0x22, target.s);
+						if (cur_env[v].r != target.r) set_local(v, 0x23, target.r);
+					}
+				} else {
+					if (cur_env[v].a != target.a) set_local(v, 0x20, target.a);
+					if (cur_env[v].d != target.d) set_local(v, 0x21, target.d);
+					if (cur_env[v].s != target.s) set_local(v, 0x22, target.s);
+					if (cur_env[v].r != target.r) set_local(v, 0x23, target.r);
+				}
+			} else {
+				const uint8_t mode_fx = target.gainMode == 0 ? 1 : target.gainMode == 4 ? 2 :
+					target.gainMode == 5 ? 3 : target.gainMode == 6 ? 4 : 5;
+				const uint8_t gain_val = target.gainMode == 0 ? (target.gain & 0x7f) : (target.gain & 0x1f);
+				const bool entering = !env_state_valid[v] || cur_env[v].useEnv;
+				if (entering) {
+					set_local(v, 0x15, mode_fx);
+					set_local(v, 0x16, gain_val);
+				} else {
+					if (cur_env[v].gainMode != target.gainMode) set_local(v, 0x15, mode_fx);
+					if (cur_env[v].gain != target.gain) set_local(v, 0x16, gain_val);
+				}
+			}
+			cur_env[v] = target;
+			env_state_valid[v] = true;
 		};
 		std::vector<FurEffect> globals;
 		auto add_global = [&](uint8_t code, uint8_t value) {
@@ -1273,8 +1337,9 @@ static void convert_fur(const fs::path& in, const fs::path& out, const Options& 
 			const size_t sample_idx = resolve_sample(regs[0x5d], regs[v * 16 + 4], v, r);
 			FurInstrumentData ins = instrument_from_regs(v, sample_idx);
 			const int ins_idx = add_instrument(ins);
+			const FurEnvState instrument_env{ins.useEnv, ins.gainMode, ins.gain, ins.a, ins.d, ins.s, ins.r};
 			FurCell& cell = cell_at_row(r, v);
-			emit_note_cell(cell, uint32_t(pitch), int(sample_idx));
+			emit_note_cell(cell, uint32_t(pitch), int(sample_idx), v, r);
 			cell.instrument = ins_idx;
 			voice_sample[v] = int(sample_idx);
 			if (legato[v]) {
@@ -1284,8 +1349,16 @@ static void convert_fur(const fs::path& in, const fs::path& out, const Options& 
 			sounding[v] = true;
 			initial_direct[v] = false;
 			last_pitch[v] = pitch;
-			cur_env[v] = FurEnvState{ins.useEnv, ins.gainMode, ins.gain, ins.a, ins.d, ins.s, ins.r};
-			env_state_valid[v] = true;
+			// Furnace SNES only reloads DivInstrumentSNES state on a note-on when
+			// the instrument column changed. A same-instrument retrigger keeps any
+			// 15xx/16xx state left by the previous note, so restore it explicitly.
+			if (last_note_ins[v] != ins_idx) {
+				cur_env[v] = instrument_env;
+				env_state_valid[v] = true;
+			} else {
+				apply_env_target(v, instrument_env);
+			}
+			last_note_ins[v] = ins_idx;
 		}
 
 		if (row0) {
@@ -1310,7 +1383,7 @@ static void convert_fur(const fs::path& in, const fs::path& out, const Options& 
 				}
 				const int ins_idx = add_instrument(ins);
 				FurCell& cell = cell_at_row(r, v);
-				emit_note_cell(cell, uint32_t(pitch), int(sample_idx));
+				emit_note_cell(cell, uint32_t(pitch), int(sample_idx), v, r);
 				cell.instrument = ins_idx;
 				voice_sample[v] = int(sample_idx);
 				sounding[v] = true;
@@ -1318,105 +1391,71 @@ static void convert_fur(const fs::path& in, const fs::path& out, const Options& 
 				initial_direct[v] = direct_mode;
 				cur_env[v] = FurEnvState{ins.useEnv, ins.gainMode, ins.gain, ins.a, ins.d, ins.s, ins.r};
 				env_state_valid[v] = true;
+				last_note_ins[v] = ins_idx;
 				if (direct_mode) last_envx[v] = envx;
 			}
 		}
 
+		std::array<bool, 8> fast_silence_row{};
 		for (int v = 0; v < 8; ++v) {
-			if (!koff_row[v] || kon_row[v]) continue;
+			if (kon_row[v] || !sounding[v] || !env_write_row[v] || (row0 && initial_trigger[v])) continue;
+			const FurEnvState target = env_from_regs(v);
+			if (target.useEnv) continue;
+			const bool fast_decrease = (target.gainMode == 4 || target.gainMode == 5) && target.gain >= 24;
+			const bool direct_zero = target.gainMode == 0 && target.gain == 0;
+			if (fast_decrease || direct_zero) fast_silence_row[v] = true;
+		}
+
+		for (int v = 0; v < 8; ++v) {
+			if (!(koff_row[v] || fast_silence_row[v]) || kon_row[v]) continue;
 			FurCell& cell = cell_at_row(r, v);
 			cell.note = FurNoteKind::Off;
 			cell.instrument = -1;
 			cell.rawFreq = 0;
+			if (legato[v]) {
+				set_local(v, 0xea, 0x00);
+				legato[v] = false;
+			}
+		}
+
+		std::array<bool, 8> silence_row{};
+		for (int v = 0; v < 8; ++v) {
+			if (kon_row[v]) continue;
+			if (envx_seen[v] && (envx_final[v] & 0x7f) == 0) silence_row[v] = true;
+			if (env_write_row[v]) {
+				const uint8_t adsr1 = regs[v * 16 + 5], gain_reg = regs[v * 16 + 7];
+				if (!(adsr1 & 0x80) && !(gain_reg & 0x80) && (gain_reg & 0x7f) == 0)
+					silence_row[v] = true;
+			}
 		}
 
 		for (int v = 0; v < 8; ++v) {
 			int pitch = (regs[v * 16 + 2] | ((regs[v * 16 + 3] & 0x3f) << 8)) & 0x3fff;
 			pitch = std::clamp(pitch, 1, 0x3fff);
-			if (kon_row[v] || koff_row[v] || (row0 && initial_trigger[v])) {
-				if (!sounding[v]) last_pitch[v] = pitch;
+			if (kon_row[v] || koff_row[v] || fast_silence_row[v] || (row0 && initial_trigger[v])) {
+				if (!sounding[v] || fast_silence_row[v]) last_pitch[v] = pitch;
 				continue;
 			}
-			if (sounding[v] && pitch != last_pitch[v]) {
+			if (sounding[v] && !silence_row[v] && pitch != last_pitch[v]) {
 				FurCell& cell = cell_at_row(r, v);
-				emit_note_cell(cell, uint32_t(pitch), voice_sample[v]);
+				emit_note_cell(cell, uint32_t(pitch), voice_sample[v], v, r);
 				cell.instrument = -1;
 				if (!legato[v]) {
 					set_local(v, 0xea, 0x01);
 					legato[v] = true;
 				}
 				last_pitch[v] = pitch;
-			} else if (!sounding[v]) {
+			} else if (!sounding[v] || silence_row[v]) {
 				last_pitch[v] = pitch;
 			}
 		}
-
-		auto emit_target_env = [&](int v) {
-			const uint8_t adsr1 = regs[v * 16 + 5], adsr2 = regs[v * 16 + 6], gain_reg = regs[v * 16 + 7];
-			FurEnvState target;
-			target.a = adsr1 & 15;
-			target.d = (adsr1 >> 4) & 7;
-			target.s = (adsr2 >> 5) & 7;
-			target.r = adsr2 & 31;
-			if (adsr1 & 0x80) {
-				target.useEnv = true;
-				target.gainMode = 0;
-				target.gain = 127;
-				const bool entering = !env_state_valid[v] || !cur_env[v].useEnv;
-				if (entering) {
-					set_local(v, 0x15, 0x00);
-					if (!env_state_valid[v]) {
-						set_local(v, 0x20, target.a);
-						set_local(v, 0x21, target.d);
-						set_local(v, 0x22, target.s);
-						set_local(v, 0x23, target.r);
-					} else {
-						if (cur_env[v].a != target.a) set_local(v, 0x20, target.a);
-						if (cur_env[v].d != target.d) set_local(v, 0x21, target.d);
-						if (cur_env[v].s != target.s) set_local(v, 0x22, target.s);
-						if (cur_env[v].r != target.r) set_local(v, 0x23, target.r);
-					}
-				} else {
-					if (cur_env[v].a != target.a) set_local(v, 0x20, target.a);
-					if (cur_env[v].d != target.d) set_local(v, 0x21, target.d);
-					if (cur_env[v].s != target.s) set_local(v, 0x22, target.s);
-					if (cur_env[v].r != target.r) set_local(v, 0x23, target.r);
-				}
-				cur_env[v] = target;
-				env_state_valid[v] = true;
-			} else {
-				target.useEnv = false;
-				const uint8_t g = gain_reg;
-				if (!(g & 0x80)) {
-					target.gainMode = 0;
-					target.gain = g & 0x7f;
-				} else {
-					const uint8_t m = (g >> 5) & 3;
-					target.gainMode = m == 0 ? 4 : m == 1 ? 5 : m == 2 ? 6 : 7;
-					target.gain = g & 0x1f;
-				}
-				const uint8_t mode_fx = target.gainMode == 0 ? 1 : target.gainMode == 4 ? 2 :
-					target.gainMode == 5 ? 3 : target.gainMode == 6 ? 4 : 5;
-				const uint8_t gain_val = target.gainMode == 0 ? (target.gain & 0x7f) : (target.gain & 0x1f);
-				const bool entering = !env_state_valid[v] || cur_env[v].useEnv;
-				if (entering) {
-					set_local(v, 0x15, mode_fx);
-					set_local(v, 0x16, gain_val);
-				} else {
-					if (cur_env[v].gainMode != target.gainMode) set_local(v, 0x15, mode_fx);
-					if (cur_env[v].gain != target.gain) set_local(v, 0x16, gain_val);
-				}
-				cur_env[v] = target;
-				env_state_valid[v] = true;
-			}
-		};
 
 		for (int v = 0; v < 8; ++v) {
 			if (kon_row[v] || (row0 && initial_trigger[v])) continue;
 			if (initial_direct[v]) {
 				if (env_write_row[v]) {
 					initial_direct[v] = false;
-					emit_target_env(v);
+					if (!fast_silence_row[v]) apply_env_target(v, env_from_regs(v));
 				} else if (envx_seen[v]) {
 					const uint8_t new_env = envx_final[v] & 0x7f;
 					if (new_env != last_envx[v]) {
@@ -1429,11 +1468,25 @@ static void convert_fur(const fs::path& in, const fs::path& out, const Options& 
 						if (new_env == 0) {
 							initial_direct[v] = false;
 							sounding[v] = false;
+							if (legato[v]) {
+								set_local(v, 0xea, 0x00);
+								legato[v] = false;
+							}
 						}
 					}
 				}
-			} else if (env_write_row[v] && sounding[v]) {
-				emit_target_env(v);
+			} else if (env_write_row[v] && sounding[v] && !fast_silence_row[v]) {
+				const FurEnvState target = env_from_regs(v);
+				// Instrument state owns ADSR definitions. Only retain genuine
+				// non-terminal gain-mode changes as runtime effects.
+				if (!target.useEnv) apply_env_target(v, target);
+			}
+			if (silence_row[v]) {
+				sounding[v] = false;
+				if (legato[v]) {
+					set_local(v, 0xea, 0x00);
+					legato[v] = false;
+				}
 			}
 			if (envx_seen[v] && envx_final[v] == 0 && !kon_row[v]) sounding[v] = false;
 		}
@@ -1476,17 +1529,34 @@ static void convert_fur(const fs::path& in, const fs::path& out, const Options& 
 			song.samples[size_t(sample_idx)].centerRate = center;
 			calibrated[sample_idx] = center;
 		}
+		std::stable_sort(normal_note_refs.begin(), normal_note_refs.end(),
+			[](const FurNormalNoteRef& a, const FurNormalNoteRef& b) {
+				if (a.row != b.row) return a.row < b.row;
+				return a.channel < b.channel;
+			});
+		std::array<int, 8> current_pitch_offset{};
+		current_pitch_offset.fill(0);
+		std::array<bool, 8> loop_pitch_synced{};
+		loop_pitch_synced.fill(false);
 		for (const FurNormalNoteRef& ref : normal_note_refs) {
 			FurCell& cell = *ref.cell;
-			if (cell.note != FurNoteKind::Raw) continue;
+			if (cell.note != FurNoteKind::Raw || ref.channel < 0 || ref.channel >= 8) continue;
 			uint32_t center = 32000;
 			auto it = calibrated.find(ref.sample);
 			if (it != calibrated.end()) center = it->second;
-			const int note = fur_notes::choose_normal_note(cell.rawFreq, center);
-			if (note >= 0) {
-				cell.note = FurNoteKind::Normal;
-				cell.noteValue = uint8_t(note);
+			int note = -1, offset = 0;
+			if (!fur_notes::choose_normal_note_fine(ref.pitch, center, note, offset)) continue;
+			const int ch = ref.channel;
+			const bool need_loop_sync = has_loop && ref.row >= loop_row && !loop_pitch_synced[size_t(ch)];
+			const bool need_fx = need_loop_sync || offset != current_pitch_offset[size_t(ch)];
+			if (need_fx && cell.effects.size() >= 8) continue;
+			cell.note = FurNoteKind::Normal;
+			cell.noteValue = uint8_t(note);
+			if (need_fx) {
+				cell.effects.push_back({0xe5, uint8_t(offset + 128)});
+				current_pitch_offset[size_t(ch)] = offset;
 			}
+			if (need_loop_sync) loop_pitch_synced[size_t(ch)] = true;
 		}
 	}
 
