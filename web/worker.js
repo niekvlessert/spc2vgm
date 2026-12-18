@@ -14,18 +14,22 @@ self.onmessage = async ({ data }) => {
       const files = mod.FS.readdir('/tracks').filter(name => /\.spc$/i.test(name)).sort().map(name => ({ name, bytes: mod.FS.readFile(`/tracks/${name}`).buffer }));
       self.postMessage({ type: 'extracted', files }, files.map(file => file.bytes));
     } else if (data.type === 'convert') {
+      const format = data.format || 'fur';
+      if (format !== 'fur' && format !== 'vgm') throw new Error(`Unknown output format: ${format}`);
       importScripts('./dist/spc2vgm.js');
       const mod = await create_spc2vgm(options);
       mod.FS.mkdir('/input'); mod.FS.mkdir('/output');
       const inputPath = '/input/' + (data.name || 'track.spc').split(/[\\/]/).pop();
       mod.FS.writeFile(inputPath, new Uint8Array(data.bytes));
-      const args = [inputPath, '-o', '/output/track.vgm', '--auto-playback', '--prune-samples', '--jobs', '1', '--opl4-ram-kib', String(data.ram), '--creator', data.creator || 'spc2vgm'];
+      const ext = format === 'fur' ? 'fur' : 'vgm';
+      const args = [inputPath, '-o', `/output/track.${ext}`, '--format', format, '--jobs', '1', '--creator', data.creator || 'spc2vgm'];
+      if (format === 'vgm') args.push('--auto-playback', '--prune-samples', '--opl4-ram-kib', String(data.ram ?? 256));
       if (data.seconds) args.push('--playback', String(data.seconds));
       const code = mod.callMain(args);
       if (code !== 0) throw new Error(logs.slice(-4).join('\n') || `Conversion failed (${code})`);
-      let bytes = mod.FS.readFile('/output/track.vgm');
+      let bytes = mod.FS.readFile(`/output/track.${ext}`);
       // Release the converter's runtime when this worker terminates.
-      if (data.optimize) {
+      if (format === 'vgm' && data.optimize) {
         importScripts('./dist/vgm_cmp.js');
         const optimizer = await create_vgm_cmp(options);
         optimizer.FS.writeFile('/track.vgm', bytes);

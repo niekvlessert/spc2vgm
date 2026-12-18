@@ -30,6 +30,11 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build
 ```
 
+On Windows, zlib must be provided via a standalone vcpkg checkout
+(`x64-windows-static` triplet). Run `scripts\build_windows.cmd`, or set it up
+manually as documented in `README.md`'s Build section. The Visual
+Studio-bundled vcpkg is manifest-mode only and cannot be used.
+
 Important dependencies:
 
 - `external/smwcentral-spc-player`: SPC execution, DSP emulation, and rendering.

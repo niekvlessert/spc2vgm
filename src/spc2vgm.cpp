@@ -2,6 +2,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -9,8 +10,10 @@
 #include <iomanip>
 #include <iostream>
 #include <limits>
+#include <map>
 #include <mutex>
 #include <optional>
+#include <sstream>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -24,6 +27,7 @@
 #include "player/playera.hpp"
 #include "player/vgmplayer.hpp"
 #include "utils/MemoryLoader.h"
+#include "fur_writer.h"
 
 namespace fs = std::filesystem;
 using Bytes = std::vector<uint8_t>;
@@ -71,12 +75,16 @@ static unsigned default_jobs() {
 #endif
 }
 
+enum class OutputFormat { Fur, Vgm };
+
 struct Options {
 	fs::path input, output, manifest, batch, batch_output, manifest_output;
 	std::string creator = "spc2vgm";
 	double playback = -1, fallback = 120, header_gain = 0, hardware_gain = 6;
 	int minimum_tl = 8, max_samples = 128, solo_voice = -1, jobs = default_jobs();
 	uint32_t opl4_ram_size = OPL4_DEFAULT_RAM_SIZE;
+	OutputFormat format = OutputFormat::Fur;
+	std::vector<std::string> explicit_options;
 	bool auto_playback = false, no_loop_detect = false, header_gain_set = false, debug = false, wav = false, prune_samples = false;
 };
 
@@ -342,10 +350,12 @@ static RamImage build_ram(const std::vector<Sample>& samples, bool sparse, bool 
 	return {std::move(ram), std::move(ranges), upload_size, ram_size};
 }
 
-static std::vector<Write> trace_spc(const Bytes& data, double seconds, AudioStats* audio_stats = nullptr) {
+static std::vector<Write> trace_spc(const Bytes& data, double seconds, AudioStats* audio_stats = nullptr,
+	std::array<uint8_t, 128>* snapshot = nullptr) {
 	std::vector<Write> writes; trace_target = &writes; trace_clock_base = 0;
 	SNES_SPC spc; if (auto e = spc.init()) throw std::runtime_error(e);
 	if (auto e = spc.load_spc(data.data(), data.size())) throw std::runtime_error(e);
+	if (snapshot) for (int r = 0; r < 128; ++r) (*snapshot)[r] = uint8_t(spc.dsp.read(r));
 	std::vector<SNES_SPC::sample_t> audio(2048);
 	std::array<int,8> env;
 	for(int v=0;v<8;++v)env[v]=spc.dsp.read(v*16+SPC_DSP::v_envx);
@@ -773,7 +783,7 @@ static void manifest(const fs::path&p,const std::vector<Sample>&s){
 	fs::create_directories(p.parent_path());std::ofstream o(p);o<<"wave,srcn,srcn_aliases,start_hex,loop_hex,brr_bytes,pcm_samples,loop_sample,looped\n";
 	for(int i=0;i<int(s.size());++i)if(s[i].used){o<<i<<','<<s[i].index<<',';for(size_t a=0;a<s[i].srcn_aliases.size();++a){if(a)o<<'|';o<<s[i].srcn_aliases[a];}o<<",0x"<<std::hex<<std::uppercase<<std::setw(4)<<std::setfill('0')<<s[i].start<<",0x"<<std::setw(4)<<s[i].loop<<std::dec<<','<<s[i].brr.size()<<','<<s[i].pcm.size()<<','<<s[i].loop_sample<<','<<s[i].looped<<'\n';}
 }
-static void convert(const fs::path&in,const fs::path&out,const fs::path&csv,const Options&opt){
+static void convert_vgm(const fs::path&in,const fs::path&out,const fs::path&csv,const Options&opt){
 	Bytes d=read_file(in);if(d.size()<SPC_DSP_OFFSET+SPC_DSP_SIZE||std::memcmp(d.data(),"SNES-SPC700 Sound File Data",25))throw std::runtime_error("invalid SPC: "+in.string());
 	auto samples=extract_samples(d.data()+SPC_RAM_OFFSET,d.data()+SPC_DSP_OFFSET,opt.max_samples);Timing ti=timing(d,opt.fallback);double seconds=opt.playback>=0?opt.playback:ti.duration;const double traced_seconds=seconds;AudioStats traced_original;auto events=trace_spc(d,seconds,opt.solo_voice<0?&traced_original:nullptr);auto loop=ti.loop_start;
 	if(!loop&&!opt.no_loop_detect)if(auto found=detect_loop(events,d.data()+SPC_DSP_OFFSET)){loop=found->first;seconds=found->second;}
@@ -799,6 +809,721 @@ static void convert(const fs::path&in,const fs::path&out,const fs::path&csv,cons
 		std::cout<<"wrote "<<wav<<"\n";
 	}
 }
+static constexpr double FUR_SNES_FRAME_HZ = 60.0988;
+
+struct FurParsedSample {
+	int start = 0, loop = 0;
+	uint32_t samples = 0;
+	bool looped = false;
+	uint32_t loopStart = 0;
+	Bytes brr;
+};
+
+static int fur_pan_value(uint8_t raw) {
+	const int v = signed8(raw);
+	return std::min(254, 2 * std::abs(v));
+}
+
+static uint8_t fur_invert_value(uint8_t raw_l, uint8_t raw_r) {
+	const int l = signed8(raw_l), r = signed8(raw_r);
+	const bool inv_l = l < 0 && fur_pan_value(raw_l) > 0;
+	const bool inv_r = r < 0 && fur_pan_value(raw_r) > 0;
+	return uint8_t((inv_l ? 0x10 : 0) | (inv_r ? 0x01 : 0));
+}
+
+static void convert_fur(const fs::path& in, const fs::path& out, const Options& opt) {
+	Bytes d = read_file(in);
+	if (d.size() < SPC_DSP_OFFSET + SPC_DSP_SIZE || std::memcmp(d.data(), "SNES-SPC700 Sound File Data", 25))
+		throw std::runtime_error("invalid SPC: " + in.string());
+	const uint8_t* ram = d.data() + SPC_RAM_OFFSET;
+
+	Timing ti = timing(d, opt.fallback);
+	double seconds = opt.playback >= 0 ? opt.playback : ti.duration;
+	std::array<uint8_t, 128> initial_dsp{};
+	auto events = trace_spc(d, seconds, nullptr, &initial_dsp);
+	auto loop = ti.loop_start;
+	if (!loop && !opt.no_loop_detect)
+		if (auto found = detect_loop(events, d.data() + SPC_DSP_OFFSET)) {
+			loop = found->first;
+			seconds = found->second;
+		}
+	const int64_t playback_end = std::llround(seconds * SPC_CLOCK);
+	events.erase(std::remove_if(events.begin(), events.end(), [=](const Write& w) {
+		return w.clock > playback_end;
+	}), events.end());
+	std::stable_sort(events.begin(), events.end(), [](const Write& a, const Write& b) {
+		return a.clock < b.clock;
+	});
+
+	auto row_for = [](int64_t clock) -> int64_t {
+		const int64_t row = std::llround(double(clock) * FUR_SNES_FRAME_HZ / double(SPC_CLOCK));
+		return std::max<int64_t>(0, row);
+	};
+	int64_t last_row = std::max<int64_t>(0, std::llround(seconds * FUR_SNES_FRAME_HZ));
+	for (const auto& w : events) last_row = std::max(last_row, row_for(w.clock));
+	if (last_row + 1 > int64_t(256) * 256) {
+		const int64_t needed = (last_row + 1 + 255) / 256;
+		throw std::runtime_error("Fur supports at most 256 orders; song needs " + std::to_string(needed));
+	}
+
+	struct OrderSpan { int64_t start; int rows; };
+	std::vector<OrderSpan> spans;
+	auto add_segment = [&](int64_t begin, int64_t end) {
+		if (begin >= end) return;
+		for (int64_t p = begin; p < end;) {
+			const int len = int(std::min<int64_t>(256, end - p));
+			spans.push_back({p, len});
+			p += len;
+		}
+	};
+	const bool has_loop = loop.has_value();
+	int64_t loop_row = 0;
+	if (has_loop) {
+		loop_row = int64_t(std::llround(*loop * FUR_SNES_FRAME_HZ));
+		loop_row = std::clamp<int64_t>(loop_row, 0, last_row);
+	}
+	if (has_loop && loop_row > 0) {
+		add_segment(0, loop_row);
+		add_segment(loop_row, last_row + 1);
+	} else {
+		add_segment(0, last_row + 1);
+	}
+	if (spans.size() > 256)
+		throw std::runtime_error("Fur supports at most 256 orders; song needs " + std::to_string(spans.size()));
+	if (spans.empty()) throw std::runtime_error("Fur song has no orders");
+	int loop_order = -1;
+	if (has_loop) {
+		for (size_t i = 0; i < spans.size(); ++i)
+			if (spans[i].start == loop_row) { loop_order = int(i); break; }
+		if (loop_order < 0) loop_order = 0;
+	}
+
+	Metadata tags = metadata(d, opt);
+	if (tags.title.empty()) tags.title = in.stem().string();
+	FurModule song;
+	song.title = tags.title;
+	song.game = tags.game;
+	song.artist = tags.artist;
+	song.creator = opt.creator;
+	song.hz = float(FUR_SNES_FRAME_HZ);
+	song.patLen = 256;
+	song.hilightA = 4;
+	song.hilightB = 16;
+
+	const size_t orders_len = spans.size();
+	song.orders.assign(8, std::vector<int>(orders_len));
+	for (size_t ch = 0; ch < 8; ++ch)
+		for (size_t oi = 0; oi < orders_len; ++oi) song.orders[ch][oi] = int(oi);
+	song.patterns.resize(8);
+	for (size_t ch = 0; ch < 8; ++ch) {
+		song.patterns[ch].resize(orders_len);
+		for (size_t oi = 0; oi < orders_len; ++oi)
+			song.patterns[ch][oi].assign(song.patLen, FurCell{});
+	}
+	std::vector<std::pair<int, int>> row_loc(size_t(last_row + 1));
+	for (size_t oi = 0; oi < spans.size(); ++oi)
+		for (int lr = 0; lr < spans[oi].rows; ++lr)
+			row_loc[size_t(spans[oi].start + lr)] = {int(oi), lr};
+
+	// Directory entries are kept raw and BRR bodies are only parsed for samples
+	// actually referenced by a key-on or an active-at-capture voice.
+	std::set<int> dir_pages;
+	dir_pages.insert(initial_dsp[0x5d]);
+	for (const auto& e : events)
+		if (e.reg == 0x5d) dir_pages.insert(e.value);
+	struct DirEntry { int start, loop; };
+	std::map<std::pair<int, int>, DirEntry> dir_entries;
+	const int scan_limit = std::max(1, std::min(128, opt.max_samples));
+	for (int page : dir_pages) {
+		const int directory = (page & 0xff) << 8;
+		for (int index = 0; index < scan_limit; ++index) {
+			const int entry = directory + index * 4;
+			if (entry + 4 > int(SPC_RAM_SIZE)) break;
+			const int start = le16(ram + entry), sample_loop = le16(ram + entry + 2);
+			if (!start || start + 9 > int(SPC_RAM_SIZE)) continue;
+			dir_entries.emplace(std::make_pair(page, index), DirEntry{start, sample_loop});
+		}
+	}
+	std::vector<FurParsedSample> parsed_samples;
+	std::map<std::pair<int, int>, size_t> parsed_by_key;
+	std::map<size_t, size_t> used_parsed;
+
+	auto resolve_sample = [&](int dir_page, int srcn, int voice, int64_t row) -> size_t {
+		auto eit = dir_entries.find(std::make_pair(dir_page & 0xff, srcn));
+		if (eit == dir_entries.end()) {
+			std::ostringstream msg;
+			msg << "voice " << voice << " row " << row << ": unreadable sample DIR=0x"
+				<< std::hex << std::uppercase << std::setw(4) << std::setfill('0') << ((dir_page & 0xff) << 8)
+				<< std::dec << " SRCN=" << srcn;
+			throw std::runtime_error(msg.str());
+		}
+		const int start = eit->second.start, sample_loop = eit->second.loop;
+		const auto key = std::make_pair(start, sample_loop);
+		size_t parsed_idx = 0;
+		auto pit = parsed_by_key.find(key);
+		if (pit != parsed_by_key.end()) {
+			parsed_idx = pit->second;
+		} else {
+			FurParsedSample ps;
+			ps.start = start;
+			ps.loop = sample_loop;
+			int pos = start, blocks = 0, loop_sample = -1;
+			bool last_loop_bit = false;
+			while (pos + 9 <= int(SPC_RAM_SIZE)) {
+				if (pos == sample_loop) loop_sample = blocks * 16;
+				ps.brr.insert(ps.brr.end(), ram + pos, ram + pos + 9);
+				++blocks;
+				if (ram[pos] & 1) {
+					last_loop_bit = (ram[pos] & 2) != 0;
+					break;
+				}
+				pos += 9;
+			}
+			if (!blocks) {
+				std::ostringstream msg;
+				msg << "voice " << voice << " row " << row << ": unreadable sample DIR=0x"
+					<< std::hex << std::uppercase << std::setw(4) << std::setfill('0') << ((dir_page & 0xff) << 8)
+					<< std::dec << " SRCN=" << srcn;
+				throw std::runtime_error(msg.str());
+			}
+			ps.samples = uint32_t(blocks) * 16;
+			ps.looped = last_loop_bit && loop_sample >= 0 && uint32_t(loop_sample) < ps.samples;
+			ps.loopStart = ps.looped ? uint32_t(loop_sample) : 0;
+			parsed_idx = parsed_samples.size();
+			parsed_samples.push_back(std::move(ps));
+			parsed_by_key.emplace(key, parsed_idx);
+		}
+		auto uit = used_parsed.find(parsed_idx);
+		if (uit != used_parsed.end()) return uit->second;
+		if (song.samples.size() >= 32768)
+			throw std::runtime_error("Fur supports at most 32768 samples");
+		const FurParsedSample& ps = parsed_samples[parsed_idx];
+		FurSampleData fs;
+		char sample_name[32];
+		std::snprintf(sample_name, sizeof(sample_name), "S%03d", int(song.samples.size()));
+		fs.name = sample_name;
+		fs.brr = ps.brr;
+		fs.samples = ps.samples;
+		fs.loop = ps.looped;
+		fs.loopStart = ps.loopStart;
+		const size_t module_idx = song.samples.size();
+		song.samples.push_back(std::move(fs));
+		used_parsed.emplace(parsed_idx, module_idx);
+		return module_idx;
+	};
+
+	std::map<std::tuple<size_t, bool, uint8_t, uint8_t, uint8_t, uint8_t, uint8_t, uint8_t>, int> instrument_map;
+	auto add_instrument = [&](FurInstrumentData ins) -> int {
+		const auto key = std::make_tuple(size_t(ins.sample), ins.useEnv, ins.gainMode, ins.gain, ins.a, ins.d, ins.s, ins.r);
+		auto it = instrument_map.find(key);
+		if (it != instrument_map.end()) return it->second;
+		if (song.instruments.size() >= 256)
+			throw std::runtime_error("Fur supports at most 256 instruments");
+		char ins_name[32];
+		std::snprintf(ins_name, sizeof(ins_name), "I%03d", int(song.instruments.size()));
+		ins.name = ins_name;
+		const int idx = int(song.instruments.size());
+		song.instruments.push_back(std::move(ins));
+		instrument_map.emplace(key, idx);
+		return idx;
+	};
+
+	std::array<uint8_t, 128> regs = initial_dsp;
+	std::array<uint8_t, 128> row0_regs{};
+	bool got_row0 = false;
+
+	auto instrument_from_regs = [&](int v, size_t sample_idx) -> FurInstrumentData {
+		FurInstrumentData ins;
+		ins.sample = uint16_t(sample_idx);
+		const uint8_t adsr1 = regs[v * 16 + 5], adsr2 = regs[v * 16 + 6], gain_reg = regs[v * 16 + 7];
+		ins.a = adsr1 & 15;
+		ins.d = (adsr1 >> 4) & 7;
+		ins.s = (adsr2 >> 5) & 7;
+		ins.r = adsr2 & 31;
+		if (adsr1 & 0x80) {
+			ins.useEnv = true;
+			ins.gainMode = 0;
+			ins.gain = 127;
+		} else {
+			ins.useEnv = false;
+			if (!(gain_reg & 0x80)) {
+				ins.gainMode = 0;
+				ins.gain = gain_reg & 0x7f;
+			} else {
+				const uint8_t mode = (gain_reg >> 5) & 3;
+				ins.gainMode = mode == 0 ? 4 : mode == 1 ? 5 : mode == 2 ? 6 : 7;
+				ins.gain = gain_reg & 0x1f;
+			}
+		}
+		return ins;
+	};
+
+	struct FurEnvState {
+		bool useEnv = true;
+		uint8_t gainMode = 0, gain = 127, a = 15, d = 7, s = 7, r = 0;
+	};
+	std::array<bool, 8> sounding{}, initial_direct{}, legato{}, env_state_valid{};
+	std::array<uint8_t, 8> last_envx{};
+	std::array<int, 8> last_pitch{}, emitted_pan_l{}, emitted_pan_r{};
+	std::array<uint8_t, 8> emitted_invert{}, emitted_fir{};
+	std::array<bool, 8> emitted_noise{}, emitted_echo_bit{}, emitted_mod{};
+	std::array<FurEnvState, 8> cur_env{};
+	bool emitted_echo_on = false;
+	uint8_t emitted_delay = 0, emitted_echo_l = 0, emitted_echo_r = 0, emitted_feedback = 0;
+	uint8_t emitted_noise_freq = 0, emitted_dry_l = 0, emitted_dry_r = 0;
+
+	auto cell_at_row = [&](int64_t rr, int ch) -> FurCell& {
+		const auto loc = row_loc[size_t(rr)];
+		return song.patterns[size_t(ch)][size_t(loc.first)][size_t(loc.second)];
+	};
+
+	size_t event_pos = 0;
+	for (int64_t r = 0; r <= last_row; ++r) {
+		std::array<bool, 8> kon_row{}, koff_row{}, env_write_row{}, envx_seen{};
+		std::array<uint8_t, 8> envx_first{}, envx_final{};
+		while (event_pos < events.size() && row_for(events[event_pos].clock) <= r) {
+			const Write& e = events[event_pos++];
+			if (e.reg >= 0x80) {
+				const int v = int(e.reg) - 0x80;
+				if (v >= 0 && v < 8) {
+					if (!envx_seen[v]) envx_first[v] = e.value;
+					envx_seen[v] = true;
+					envx_final[v] = e.value;
+				}
+				continue;
+			}
+			regs[e.reg] = e.value;
+			if (e.reg == 0x4c) {
+				for (int v = 0; v < 8; ++v)
+					if (e.value & (1 << v)) kon_row[v] = true;
+			} else if (e.reg == 0x5c) {
+				for (int v = 0; v < 8; ++v)
+					if (e.value & (1 << v)) koff_row[v] = true;
+			} else {
+				const int v = int(e.reg) >> 4, s = int(e.reg) & 15;
+				if (v < 8 && (s == 5 || s == 6 || s == 7)) env_write_row[v] = true;
+			}
+		}
+		if (r == 0) {
+			row0_regs = regs;
+			got_row0 = true;
+		}
+
+		std::array<std::map<uint8_t, uint8_t>, 8> row_fx;
+		auto set_local = [&](int v, uint8_t code, uint8_t value) {
+			if (v >= 0 && v < 8) row_fx[v][code] = value;
+		};
+		std::vector<FurEffect> globals;
+		auto add_global = [&](uint8_t code, uint8_t value) {
+			globals.push_back({code, value});
+		};
+
+		const bool row0 = (r == 0);
+		if (row0) {
+			for (int v = 0; v < 8; ++v) {
+				const int pan_l = fur_pan_value(regs[v * 16 + 0]);
+				const int pan_r = fur_pan_value(regs[v * 16 + 1]);
+				const uint8_t inv = fur_invert_value(regs[v * 16 + 0], regs[v * 16 + 1]);
+				set_local(v, 0x81, uint8_t(pan_l));
+				set_local(v, 0x82, uint8_t(pan_r));
+				set_local(v, 0x14, inv);
+				emitted_pan_l[v] = pan_l;
+				emitted_pan_r[v] = pan_r;
+				emitted_invert[v] = inv;
+				const bool noise = (regs[0x3d] >> v) & 1;
+				const bool echo = (regs[0x4d] >> v) & 1;
+				const bool mod = (regs[0x2d] >> v) & 1;
+				set_local(v, 0x11, noise ? 1 : 0);
+				set_local(v, 0x12, echo ? 1 : 0);
+				set_local(v, 0x13, mod ? 1 : 0);
+				emitted_noise[v] = noise;
+				emitted_echo_bit[v] = echo;
+				emitted_mod[v] = mod;
+			}
+			const bool echo_on = !(regs[0x6c] & 0x20);
+			emitted_echo_on = echo_on;
+			emitted_delay = regs[0x7d] & 0x0f;
+			emitted_echo_l = regs[0x2c];
+			emitted_echo_r = regs[0x3c];
+			emitted_feedback = regs[0x0d];
+			emitted_noise_freq = regs[0x6c] & 0x1f;
+			emitted_dry_l = regs[0x0c];
+			emitted_dry_r = regs[0x1c];
+			add_global(0x18, echo_on ? 1 : 0);
+			add_global(0x19, emitted_delay);
+			add_global(0x1a, emitted_echo_l);
+			add_global(0x1b, emitted_echo_r);
+			add_global(0x1c, emitted_feedback);
+			add_global(0x1d, emitted_noise_freq);
+			add_global(0x1e, emitted_dry_l);
+			add_global(0x1f, emitted_dry_r);
+			for (int i = 0; i < 8; ++i) {
+				emitted_fir[i] = regs[0x0f + (i << 4)];
+				add_global(uint8_t(0x30 + i), emitted_fir[i]);
+			}
+		} else {
+			const bool echo_on = !(regs[0x6c] & 0x20);
+			if (echo_on != emitted_echo_on) {
+				emitted_echo_on = echo_on;
+				add_global(0x18, echo_on ? 1 : 0);
+			}
+			const uint8_t delay = regs[0x7d] & 0x0f;
+			if (delay != emitted_delay) {
+				emitted_delay = delay;
+				add_global(0x19, delay);
+			}
+			if (regs[0x2c] != emitted_echo_l) {
+				emitted_echo_l = regs[0x2c];
+				add_global(0x1a, emitted_echo_l);
+			}
+			if (regs[0x3c] != emitted_echo_r) {
+				emitted_echo_r = regs[0x3c];
+				add_global(0x1b, emitted_echo_r);
+			}
+			if (regs[0x0d] != emitted_feedback) {
+				emitted_feedback = regs[0x0d];
+				add_global(0x1c, emitted_feedback);
+			}
+			const uint8_t noise_freq = regs[0x6c] & 0x1f;
+			if (noise_freq != emitted_noise_freq) {
+				emitted_noise_freq = noise_freq;
+				add_global(0x1d, emitted_noise_freq);
+			}
+			if (regs[0x0c] != emitted_dry_l) {
+				emitted_dry_l = regs[0x0c];
+				add_global(0x1e, emitted_dry_l);
+			}
+			if (regs[0x1c] != emitted_dry_r) {
+				emitted_dry_r = regs[0x1c];
+				add_global(0x1f, emitted_dry_r);
+			}
+			for (int i = 0; i < 8; ++i) {
+				const uint8_t fv = regs[0x0f + (i << 4)];
+				if (fv != emitted_fir[i]) {
+					emitted_fir[i] = fv;
+					add_global(uint8_t(0x30 + i), fv);
+				}
+			}
+			for (int v = 0; v < 8; ++v) {
+				const int pan_l = fur_pan_value(regs[v * 16 + 0]);
+				const int pan_r = fur_pan_value(regs[v * 16 + 1]);
+				const uint8_t inv = fur_invert_value(regs[v * 16 + 0], regs[v * 16 + 1]);
+				if (pan_l != emitted_pan_l[v]) {
+					emitted_pan_l[v] = pan_l;
+					set_local(v, 0x81, uint8_t(pan_l));
+				}
+				if (pan_r != emitted_pan_r[v]) {
+					emitted_pan_r[v] = pan_r;
+					set_local(v, 0x82, uint8_t(pan_r));
+				}
+				if (inv != emitted_invert[v]) {
+					emitted_invert[v] = inv;
+					set_local(v, 0x14, inv);
+				}
+				const bool noise = (regs[0x3d] >> v) & 1;
+				if (noise != emitted_noise[v]) {
+					emitted_noise[v] = noise;
+					set_local(v, 0x11, noise ? 1 : 0);
+				}
+				const bool echo = (regs[0x4d] >> v) & 1;
+				if (echo != emitted_echo_bit[v]) {
+					emitted_echo_bit[v] = echo;
+					set_local(v, 0x12, echo ? 1 : 0);
+				}
+				const bool mod = (regs[0x2d] >> v) & 1;
+				if (mod != emitted_mod[v]) {
+					emitted_mod[v] = mod;
+					set_local(v, 0x13, mod ? 1 : 0);
+				}
+			}
+		}
+
+		std::array<bool, 8> initial_trigger{};
+		if (row0) {
+			for (int v = 0; v < 8; ++v) {
+				if (kon_row[v] || koff_row[v]) continue;
+				if (envx_seen[v]) {
+					if (envx_first[v] > 0) initial_trigger[v] = true;
+				} else if (initial_dsp[v * 16 + 8] > 0) {
+					initial_trigger[v] = true;
+				}
+			}
+		}
+
+		for (int v = 0; v < 8; ++v) {
+			if (!kon_row[v]) continue;
+			int pitch = (regs[v * 16 + 2] | ((regs[v * 16 + 3] & 0x3f) << 8)) & 0x3fff;
+			pitch = std::clamp(pitch, 1, 0x3fff);
+			const size_t sample_idx = resolve_sample(regs[0x5d], regs[v * 16 + 4], v, r);
+			FurInstrumentData ins = instrument_from_regs(v, sample_idx);
+			const int ins_idx = add_instrument(ins);
+			FurCell& cell = cell_at_row(r, v);
+			cell.note = FurNoteKind::Raw;
+			cell.rawFreq = uint32_t(pitch);
+			cell.instrument = ins_idx;
+			if (legato[v]) {
+				set_local(v, 0xea, 0x00);
+				legato[v] = false;
+			}
+			sounding[v] = true;
+			initial_direct[v] = false;
+			last_pitch[v] = pitch;
+			cur_env[v] = FurEnvState{ins.useEnv, ins.gainMode, ins.gain, ins.a, ins.d, ins.s, ins.r};
+			env_state_valid[v] = true;
+		}
+
+		if (row0) {
+			for (int v = 0; v < 8; ++v) {
+				if (!initial_trigger[v]) continue;
+				const size_t sample_idx = resolve_sample(initial_dsp[0x5d], initial_dsp[v * 16 + 4], v, 0);
+				int pitch = (initial_dsp[v * 16 + 2] | ((initial_dsp[v * 16 + 3] & 0x3f) << 8)) & 0x3fff;
+				pitch = std::clamp(pitch, 1, 0x3fff);
+				const uint8_t envx = envx_seen[v] ? envx_first[v] : initial_dsp[v * 16 + 8];
+				FurInstrumentData ins;
+				bool direct_mode;
+				if (env_write_row[v]) {
+					ins = instrument_from_regs(v, sample_idx);
+					direct_mode = false;
+				} else {
+					ins.sample = uint16_t(sample_idx);
+					ins.useEnv = false;
+					ins.gainMode = 0;
+					ins.gain = envx;
+					ins.a = 15; ins.d = 7; ins.s = 7; ins.r = 0;
+					direct_mode = true;
+				}
+				const int ins_idx = add_instrument(ins);
+				FurCell& cell = cell_at_row(r, v);
+				cell.note = FurNoteKind::Raw;
+				cell.rawFreq = uint32_t(pitch);
+				cell.instrument = ins_idx;
+				sounding[v] = true;
+				last_pitch[v] = pitch;
+				initial_direct[v] = direct_mode;
+				cur_env[v] = FurEnvState{ins.useEnv, ins.gainMode, ins.gain, ins.a, ins.d, ins.s, ins.r};
+				env_state_valid[v] = true;
+				if (direct_mode) last_envx[v] = envx;
+			}
+		}
+
+		for (int v = 0; v < 8; ++v) {
+			if (!koff_row[v] || kon_row[v]) continue;
+			FurCell& cell = cell_at_row(r, v);
+			cell.note = FurNoteKind::Off;
+			cell.instrument = -1;
+			cell.rawFreq = 0;
+		}
+
+		for (int v = 0; v < 8; ++v) {
+			int pitch = (regs[v * 16 + 2] | ((regs[v * 16 + 3] & 0x3f) << 8)) & 0x3fff;
+			pitch = std::clamp(pitch, 1, 0x3fff);
+			if (kon_row[v] || koff_row[v] || (row0 && initial_trigger[v])) {
+				if (!sounding[v]) last_pitch[v] = pitch;
+				continue;
+			}
+			if (sounding[v] && pitch != last_pitch[v]) {
+				FurCell& cell = cell_at_row(r, v);
+				cell.note = FurNoteKind::Raw;
+				cell.rawFreq = uint32_t(pitch);
+				cell.instrument = -1;
+				if (!legato[v]) {
+					set_local(v, 0xea, 0x01);
+					legato[v] = true;
+				}
+				last_pitch[v] = pitch;
+			} else if (!sounding[v]) {
+				last_pitch[v] = pitch;
+			}
+		}
+
+		auto emit_target_env = [&](int v) {
+			const uint8_t adsr1 = regs[v * 16 + 5], adsr2 = regs[v * 16 + 6], gain_reg = regs[v * 16 + 7];
+			FurEnvState target;
+			target.a = adsr1 & 15;
+			target.d = (adsr1 >> 4) & 7;
+			target.s = (adsr2 >> 5) & 7;
+			target.r = adsr2 & 31;
+			if (adsr1 & 0x80) {
+				target.useEnv = true;
+				target.gainMode = 0;
+				target.gain = 127;
+				const bool entering = !env_state_valid[v] || !cur_env[v].useEnv;
+				if (entering) {
+					set_local(v, 0x15, 0x00);
+					if (!env_state_valid[v]) {
+						set_local(v, 0x20, target.a);
+						set_local(v, 0x21, target.d);
+						set_local(v, 0x22, target.s);
+						set_local(v, 0x23, target.r);
+					} else {
+						if (cur_env[v].a != target.a) set_local(v, 0x20, target.a);
+						if (cur_env[v].d != target.d) set_local(v, 0x21, target.d);
+						if (cur_env[v].s != target.s) set_local(v, 0x22, target.s);
+						if (cur_env[v].r != target.r) set_local(v, 0x23, target.r);
+					}
+				} else {
+					if (cur_env[v].a != target.a) set_local(v, 0x20, target.a);
+					if (cur_env[v].d != target.d) set_local(v, 0x21, target.d);
+					if (cur_env[v].s != target.s) set_local(v, 0x22, target.s);
+					if (cur_env[v].r != target.r) set_local(v, 0x23, target.r);
+				}
+				cur_env[v] = target;
+				env_state_valid[v] = true;
+			} else {
+				target.useEnv = false;
+				const uint8_t g = gain_reg;
+				if (!(g & 0x80)) {
+					target.gainMode = 0;
+					target.gain = g & 0x7f;
+				} else {
+					const uint8_t m = (g >> 5) & 3;
+					target.gainMode = m == 0 ? 4 : m == 1 ? 5 : m == 2 ? 6 : 7;
+					target.gain = g & 0x1f;
+				}
+				const uint8_t mode_fx = target.gainMode == 0 ? 1 : target.gainMode == 4 ? 2 :
+					target.gainMode == 5 ? 3 : target.gainMode == 6 ? 4 : 5;
+				const uint8_t gain_val = target.gainMode == 0 ? (target.gain & 0x7f) : (target.gain & 0x1f);
+				const bool entering = !env_state_valid[v] || cur_env[v].useEnv;
+				if (entering) {
+					set_local(v, 0x15, mode_fx);
+					set_local(v, 0x16, gain_val);
+				} else {
+					if (cur_env[v].gainMode != target.gainMode) set_local(v, 0x15, mode_fx);
+					if (cur_env[v].gain != target.gain) set_local(v, 0x16, gain_val);
+				}
+				cur_env[v] = target;
+				env_state_valid[v] = true;
+			}
+		};
+
+		for (int v = 0; v < 8; ++v) {
+			if (kon_row[v] || (row0 && initial_trigger[v])) continue;
+			if (initial_direct[v]) {
+				if (env_write_row[v]) {
+					initial_direct[v] = false;
+					emit_target_env(v);
+				} else if (envx_seen[v]) {
+					const uint8_t new_env = envx_final[v] & 0x7f;
+					if (new_env != last_envx[v]) {
+						set_local(v, 0x15, 0x01);
+						set_local(v, 0x16, new_env);
+						cur_env[v].useEnv = false;
+						cur_env[v].gainMode = 0;
+						cur_env[v].gain = new_env;
+						last_envx[v] = new_env;
+						if (new_env == 0) {
+							initial_direct[v] = false;
+							sounding[v] = false;
+						}
+					}
+				}
+			} else if (env_write_row[v] && sounding[v]) {
+				emit_target_env(v);
+			}
+			if (envx_seen[v] && envx_final[v] == 0 && !kon_row[v]) sounding[v] = false;
+		}
+
+		size_t total_effects = globals.size();
+		bool local_overflow = false;
+		for (int v = 0; v < 8; ++v) {
+			total_effects += row_fx[v].size();
+			if (row_fx[v].size() > 8) local_overflow = true;
+		}
+		if (local_overflow || total_effects > 64)
+			throw std::runtime_error("row " + std::to_string(r) + " needs " + std::to_string(total_effects) +
+				" effects (Fur limit 8 per channel)");
+		for (int v = 0; v < 8; ++v) {
+			FurCell& cell = cell_at_row(r, v);
+			cell.effects.reserve(cell.effects.size() + row_fx[v].size());
+			for (const auto& [code, value] : row_fx[v]) cell.effects.push_back({code, value});
+		}
+		for (const FurEffect& fx : globals) {
+			int best = 0;
+			size_t best_count = cell_at_row(r, 0).effects.size();
+			for (int ch = 1; ch < 8; ++ch) {
+				const size_t count = cell_at_row(r, ch).effects.size();
+				if (count < best_count) { best = ch; best_count = count; }
+			}
+			if (best_count >= 8)
+				throw std::runtime_error("row " + std::to_string(r) + " needs " + std::to_string(total_effects) +
+					" effects (Fur limit 8 per channel)");
+			cell_at_row(r, best).effects.push_back(fx);
+		}
+	}
+	if (!got_row0) throw std::runtime_error("Fur conversion produced no initial row");
+
+	auto add_control_effect = [&](int64_t row, uint8_t code, uint8_t value) {
+		const auto loc = row_loc[size_t(row)];
+		int best = -1;
+		size_t best_count = std::numeric_limits<size_t>::max();
+		for (int ch = 0; ch < 8; ++ch) {
+			const auto& fx = song.patterns[ch][loc.first][loc.second].effects;
+			if (fx.size() < best_count) { best = ch; best_count = fx.size(); }
+		}
+		if (best < 0 || best_count >= 8)
+			throw std::runtime_error("row " + std::to_string(row) + " has no free effect slot for order control");
+		song.patterns[best][loc.first][loc.second].effects.push_back({code, value});
+	};
+	for (size_t oi = 0; oi < spans.size(); ++oi) {
+		const int64_t last_order_row = spans[oi].start + spans[oi].rows - 1;
+		if (oi + 1 < spans.size()) {
+			if (spans[oi].rows < song.patLen) add_control_effect(last_order_row, 0x0d, 0x00);
+		} else if (has_loop) {
+			add_control_effect(last_order_row, 0x0b, uint8_t(loop_order));
+		} else {
+			add_control_effect(last_order_row, 0xff, 0x00);
+		}
+	}
+
+	song.effectCols.assign(8, 1);
+	for (int ch = 0; ch < 8; ++ch) {
+		size_t max_fx = 0;
+		for (const auto& pat : song.patterns[ch])
+			for (const auto& cell : pat)
+				max_fx = std::max(max_fx, cell.effects.size());
+		if (max_fx > 8)
+			throw std::runtime_error("channel " + std::to_string(ch) + " needs " + std::to_string(max_fx) +
+				" effects (Fur limit 8 per channel)");
+		song.effectCols[ch] = uint8_t(std::max<size_t>(1, max_fx));
+	}
+
+	int max_delay = initial_dsp[0x7d] & 0x0f;
+	for (const auto& e : events)
+		if (e.reg < 0x80 && e.reg == 0x7d) max_delay = std::max(max_delay, int(e.value & 0x0f));
+	max_delay = std::clamp(max_delay, 0, 15);
+	uint64_t used = 0x400 + 8 * 4 + 8 * 9 * 16 + uint64_t(song.samples.size()) * 4;
+	for (const auto& s : song.samples) used += s.brr.size();
+	const uint64_t capacity = uint64_t(0xf800 - max_delay * 2048);
+	if (used > capacity)
+		throw std::runtime_error("Fur SNES sample memory overflow: need " + std::to_string(used) +
+			" bytes, capacity " + std::to_string(capacity) + " bytes");
+
+	const auto& init = row0_regs;
+	std::ostringstream flags;
+	flags << "volScaleL=0\nvolScaleR=0\n";
+	flags << "echo=" << (!(init[0x6c] & 0x20) ? "true" : "false") << "\n";
+	flags << "echoVolL=" << signed8(init[0x2c]) << "\n";
+	flags << "echoVolR=" << signed8(init[0x3c]) << "\n";
+	flags << "echoDelay=" << max_delay << "\n";
+	flags << "echoFeedback=" << signed8(init[0x0d]) << "\n";
+	for (int i = 0; i < 8; ++i)
+		flags << "echoFilter" << i << "=" << signed8(init[0x0f + (i << 4)]) << "\n";
+	flags << "echoMask=" << int(init[0x4d]) << "\n";
+	flags << "interpolationOff=false\nantiClick=false\n";
+	song.chipFlags = flags.str();
+
+	Bytes fur = write_fur(song);
+	write_file(out, fur);
+	{
+		std::lock_guard<std::mutex> lock(output_mutex);
+		std::cout << "wrote " << out << " (" << song.samples.size() << " samples, "
+			<< song.instruments.size() << " instruments, " << (last_row + 1) << " rows, "
+			<< seconds << " seconds";
+		if (has_loop) std::cout << ", loop " << *loop << "s";
+		std::cout << ")\n";
+	}
+}
+
 static void debug_export(const fs::path& input, const Options& opt)
 {
 	Bytes data = read_file(input);
@@ -831,16 +1556,139 @@ static void debug_export(const fs::path& input, const Options& opt)
 		std::cout<<"wrote "<<original<<"\n"<<"wrote "<<converted<<"\n"<<"wrote "<<direct<<"\n"<<"wrote "<<echo<<"\n";
 	}
 }
-static void usage(const char*n){std::cerr<<"usage: "<<n<<" input.spc [-o output.vgm] [--creator NAME] [--wav] [--manifest file.csv] [--auto-playback] [--prune-samples] [--opl4-ram-kib N] [--jobs N]\n       "<<n<<" --debug input.spc [--playback SECONDS] [--prune-samples] [--opl4-ram-kib N] [--jobs N]\n       "<<n<<" --batch DIR [--batch-output DIR] [--creator NAME] [--manifest-output DIR] [--prune-samples] [--opl4-ram-kib N] [--jobs N]\n       "<<n<<" --version\n"; }
-static Options parse(int ac,char**av){
-	Options o;for(int i=1;i<ac;++i){std::string a=av[i];auto value=[&](){if(++i>=ac)throw std::runtime_error("missing value after "+a);return std::string(av[i]);};
-		if(a=="-o"||a=="--output")o.output=value();else if(a=="--manifest")o.manifest=value();else if(a=="--batch")o.batch=value();else if(a=="--batch-output")o.batch_output=value();else if(a=="--manifest-output")o.manifest_output=value();else if(a=="--creator")o.creator=value();else if(a=="--playback")o.playback=std::stod(value());else if(a=="--fallback-seconds")o.fallback=std::stod(value());else if(a=="--playback-gain-db"){o.header_gain=std::stod(value());o.header_gain_set=true;}else if(a=="--hardware-gain-db")o.hardware_gain=std::stod(value());else if(a=="--minimum-tl")o.minimum_tl=std::stoi(value());else if(a=="--max-samples")o.max_samples=std::stoi(value());else if(a=="--solo-voice")o.solo_voice=std::stoi(value());else if(a=="--opl4-ram-kib"){auto kib=std::stoul(value());if(kib>2048)throw std::runtime_error("--opl4-ram-kib must be a multiple of 128 from 128 through 2048");o.opl4_ram_size=uint32_t(kib*1024);}else if(a=="--jobs")o.jobs=std::stoi(value());else if(a=="--debug")o.debug=true;else if(a=="--wav")o.wav=true;else if(a=="--auto-playback")o.auto_playback=true;else if(a=="--no-loop-detect")o.no_loop_detect=true;else if(a=="--prune-samples")o.prune_samples=true;else if(a=="--version"){std::cout<<"spc2vgm "<<SPC2VGM_VERSION<<'\n';std::exit(0);}else if(a=="-h"||a=="--help"){usage(av[0]);std::exit(0);}else if(a[0]=='-')throw std::runtime_error("unknown option "+a);else o.input=a;
-	}if(o.jobs<1)throw std::runtime_error("--jobs must be at least 1");if(o.opl4_ram_size<128*1024||o.opl4_ram_size>OPL4_MAX_RAM_SIZE||o.opl4_ram_size%(128*1024))throw std::runtime_error("--opl4-ram-kib must be a multiple of 128 from 128 through 2048");return o;
+static void usage(const char* n) {
+	std::cerr << "usage: " << n << " input.spc [-o output.fur] [--format fur|vgm] [--creator NAME] [--playback SECONDS] [--fallback-seconds N] [--max-samples N] [--auto-playback] [--no-loop-detect] [--jobs N]\n"
+		<< "       " << n << " --batch DIR [--format fur|vgm] [--batch-output DIR] [--creator NAME] [--jobs N]\n"
+		<< "       " << n << " --format vgm input.spc [-o output.vgm] [--wav] [--manifest file.csv] [--auto-playback] [--prune-samples] [--opl4-ram-kib N] [--playback-gain-db N] [--hardware-gain-db N] [--minimum-tl N] [--solo-voice N] [--jobs N]\n"
+		<< "       " << n << " --debug input.spc [--playback SECONDS] [--prune-samples] [--opl4-ram-kib N] [--jobs N]\n"
+		<< "       " << n << " --batch DIR [--format vgm] [--batch-output DIR] [--creator NAME] [--manifest-output DIR] [--prune-samples] [--opl4-ram-kib N] [--jobs N]\n"
+		<< "       " << n << " --version\n";
 }
-int main(int ac,char**av){try{Options o=parse(ac,av);if(!o.batch.empty()){if(o.debug||o.wav)throw std::runtime_error("--debug and --wav only accept a single SPC");fs::path out=o.batch_output.empty()?o.batch/"vgm":o.batch_output;std::vector<fs::path> files;for(auto&e:fs::directory_iterator(o.batch))if(e.path().extension()==".spc")files.push_back(e.path());std::sort(files.begin(),files.end());const int worker_count=std::min<int>(o.jobs,files.size());Options worker_options=o;if(worker_count>1)worker_options.jobs=1;size_t next=0;std::mutex work_mutex;std::exception_ptr failure;auto worker=[&]{for(;;){fs::path p;{std::lock_guard<std::mutex> lock(work_mutex);if(failure||next>=files.size())return;p=files[next++];}try{fs::path csv=o.manifest_output.empty()?fs::path{}:o.manifest_output/(p.stem().string()+".csv");convert(p,out/(p.stem().string()+".vgm"),csv,worker_options);}catch(const std::exception&e){std::lock_guard<std::mutex> lock(work_mutex);if(!failure)failure=std::make_exception_ptr(std::runtime_error(p.string()+": "+e.what()));return;}catch(...){std::lock_guard<std::mutex> lock(work_mutex);if(!failure)failure=std::current_exception();return;}}};
+static Options parse(int ac, char** av) {
+	Options o;
+	for (int i = 1; i < ac; ++i) {
+		std::string a = av[i];
+		auto value = [&]() {
+			if (++i >= ac) throw std::runtime_error("missing value after " + a);
+			return std::string(av[i]);
+		};
+		auto mark = [&]() { o.explicit_options.push_back(a); };
+		if (a == "-o" || a == "--output") { mark(); o.output = value(); }
+		else if (a == "--format") {
+			const std::string f = value();
+			if (f == "fur") o.format = OutputFormat::Fur;
+			else if (f == "vgm") o.format = OutputFormat::Vgm;
+			else throw std::runtime_error("--format must be fur or vgm");
+		}
+		else if (a == "--manifest") { mark(); o.manifest = value(); }
+		else if (a == "--batch") { mark(); o.batch = value(); }
+		else if (a == "--batch-output") { mark(); o.batch_output = value(); }
+		else if (a == "--manifest-output") { mark(); o.manifest_output = value(); }
+		else if (a == "--creator") { mark(); o.creator = value(); }
+		else if (a == "--playback") { mark(); o.playback = std::stod(value()); }
+		else if (a == "--fallback-seconds") { mark(); o.fallback = std::stod(value()); }
+		else if (a == "--playback-gain-db") { mark(); o.header_gain = std::stod(value()); o.header_gain_set = true; }
+		else if (a == "--hardware-gain-db") { mark(); o.hardware_gain = std::stod(value()); }
+		else if (a == "--minimum-tl") { mark(); o.minimum_tl = std::stoi(value()); }
+		else if (a == "--max-samples") { mark(); o.max_samples = std::stoi(value()); }
+		else if (a == "--solo-voice") { mark(); o.solo_voice = std::stoi(value()); }
+		else if (a == "--opl4-ram-kib") {
+			mark();
+			auto kib = std::stoul(value());
+			if (kib > 2048) throw std::runtime_error("--opl4-ram-kib must be a multiple of 128 from 128 through 2048");
+			o.opl4_ram_size = uint32_t(kib * 1024);
+		}
+		else if (a == "--jobs") { mark(); o.jobs = std::stoi(value()); }
+		else if (a == "--debug") { mark(); o.debug = true; }
+		else if (a == "--wav") { mark(); o.wav = true; }
+		else if (a == "--auto-playback") { mark(); o.auto_playback = true; }
+		else if (a == "--no-loop-detect") { mark(); o.no_loop_detect = true; }
+		else if (a == "--prune-samples") { mark(); o.prune_samples = true; }
+		else if (a == "--version") { std::cout << "spc2vgm " << SPC2VGM_VERSION << '\n'; std::exit(0); }
+		else if (a == "-h" || a == "--help") { usage(av[0]); std::exit(0); }
+		else if (a[0] == '-') throw std::runtime_error("unknown option " + a);
+		else o.input = a;
+	}
+	if (o.jobs < 1) throw std::runtime_error("--jobs must be at least 1");
+	if (o.opl4_ram_size < 128 * 1024 || o.opl4_ram_size > OPL4_MAX_RAM_SIZE || o.opl4_ram_size % (128 * 1024))
+		throw std::runtime_error("--opl4-ram-kib must be a multiple of 128 from 128 through 2048");
+	if (o.format == OutputFormat::Fur) {
+		static const char* const vgm_only[] = {
+			"--wav", "--debug", "--manifest", "--manifest-output", "--opl4-ram-kib",
+			"--playback-gain-db", "--hardware-gain-db", "--minimum-tl", "--solo-voice", "--prune-samples"
+		};
+		for (const char* opt : vgm_only)
+			if (std::find(o.explicit_options.begin(), o.explicit_options.end(), opt) != o.explicit_options.end())
+				throw std::runtime_error(std::string("--format fur cannot be used with ") + opt);
+	}
+	return o;
+}
+int main(int ac, char** av) {
+	try {
+		Options o = parse(ac, av);
+		if (!o.batch.empty()) {
+			if (o.debug || o.wav) throw std::runtime_error("--debug and --wav only accept a single SPC");
+			const bool fur = o.format == OutputFormat::Fur;
+			fs::path out = o.batch_output.empty() ? o.batch / (fur ? "fur" : "vgm") : o.batch_output;
+			std::vector<fs::path> files;
+			for (auto& e : fs::directory_iterator(o.batch))
+				if (e.path().extension() == ".spc") files.push_back(e.path());
+			std::sort(files.begin(), files.end());
+			const int worker_count = std::min<int>(o.jobs, int(files.size()));
+			Options worker_options = o;
+			if (worker_count > 1) worker_options.jobs = 1;
+			size_t next = 0;
+			std::mutex work_mutex;
+			std::exception_ptr failure;
+			auto worker = [&] {
+				for (;;) {
+					fs::path p;
+					{
+						std::lock_guard<std::mutex> lock(work_mutex);
+						if (failure || next >= files.size()) return;
+						p = files[next++];
+					}
+					try {
+						const std::string ext = fur ? ".fur" : ".vgm";
+						fs::path csv = o.manifest_output.empty() ? fs::path{} : o.manifest_output / (p.stem().string() + ".csv");
+						if (fur) convert_fur(p, out / (p.stem().string() + ext), worker_options);
+						else convert_vgm(p, out / (p.stem().string() + ext), csv, worker_options);
+					} catch (const std::exception& e) {
+						std::lock_guard<std::mutex> lock(work_mutex);
+						if (!failure) failure = std::make_exception_ptr(std::runtime_error(p.string() + ": " + e.what()));
+						return;
+					} catch (...) {
+						std::lock_guard<std::mutex> lock(work_mutex);
+						if (!failure) failure = std::current_exception();
+						return;
+					}
+				}
+			};
 #ifdef __EMSCRIPTEN__
-worker();
+			worker();
 #else
-std::vector<std::thread> workers;for(int i=0;i<worker_count;++i)workers.emplace_back(worker);for(auto&t:workers)t.join();
+			std::vector<std::thread> workers;
+			for (int i = 0; i < worker_count; ++i) workers.emplace_back(worker);
+			for (auto& t : workers) t.join();
 #endif
-if(failure)std::rethrow_exception(failure);return 0;}if(o.input.empty()){usage(av[0]);return 2;}if(o.debug){if(o.wav)throw std::runtime_error("--debug and --wav cannot be combined");debug_export(o.input,o);return 0;}if(o.output.empty()){o.output=o.input;o.output.replace_extension(".vgm");}convert(o.input,o.output,o.manifest,o);return 0;}catch(const std::exception&e){std::cerr<<e.what()<<'\n';return 1;}}
+			if (failure) std::rethrow_exception(failure);
+			return 0;
+		}
+		if (o.input.empty()) { usage(av[0]); return 2; }
+		if (o.debug) {
+			if (o.wav) throw std::runtime_error("--debug and --wav cannot be combined");
+			debug_export(o.input, o);
+			return 0;
+		}
+		if (o.output.empty()) {
+			o.output = o.input;
+			o.output.replace_extension(o.format == OutputFormat::Fur ? ".fur" : ".vgm");
+		}
+		if (o.format == OutputFormat::Fur) convert_fur(o.input, o.output, o);
+		else convert_vgm(o.input, o.output, o.manifest, o);
+		return 0;
+	} catch (const std::exception& e) {
+		std::cerr << e.what() << '\n';
+		return 1;
+	}
+}

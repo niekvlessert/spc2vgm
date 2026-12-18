@@ -3,9 +3,18 @@ const $ = id => document.getElementById(id);
 const MAX_INPUT = 64 * 1024 * 1024, MAX_OUTPUT = 512 * 1024 * 1024;
 let selected = [], busy = false, currentWorker = null, rejectWorker = null, run = 0, downloadURL = null;
 const log = line => { $('log').textContent = ($('log').textContent + line + '\n').slice(-32000); };
+function syncFormat() {
+  const fur = $('format').value !== 'vgm';
+  $('ram-label').hidden = fur;
+  $('optimize-label').hidden = fur;
+  $('ram').disabled = busy || fur;
+  $('optimize').disabled = busy || fur;
+  $('download').textContent = fur ? 'Download Fur ZIP ↓' : 'Download VGM ZIP ↓';
+}
 function setBusy(value) {
   busy = value;
-  for (const id of ['files', 'ram', 'duration', 'creator', 'optimize']) $(id).disabled = value;
+  for (const id of ['files', 'format', 'duration', 'creator']) $(id).disabled = value;
+  syncFormat();
   $('convert').disabled = value || !selected.length; $('cancel').hidden = !value;
 }
 function clearDownload() {
@@ -32,6 +41,8 @@ function choose(files) {
   setBusy(false);
 }
 $('files').addEventListener('change', event => choose(event.target.files));
+$('format').addEventListener('change', () => { syncFormat(); clearDownload(); });
+syncFormat();
 for (const type of ['dragenter', 'dragover']) $('drop').addEventListener(type, event => { event.preventDefault(); if (!busy) $('drop').classList.add('drag'); });
 for (const type of ['dragleave', 'drop']) $('drop').addEventListener(type, event => { event.preventDefault(); $('drop').classList.remove('drag'); });
 $('drop').addEventListener('drop', event => choose(event.dataTransfer.files));
@@ -66,11 +77,14 @@ function safeName(name) {
 $('convert').addEventListener('click', async () => {
   if (busy || !selected.length) return;
   const id = ++run, files = [...selected];
-  const ram = Number($('ram').value), seconds = Number($('duration').value), creator = $('creator').value.trim(), optimize = $('optimize').checked;
+  const format = $('format').value === 'vgm' ? 'vgm' : 'fur';
+  const ram = Number($('ram').value), seconds = Number($('duration').value), creator = $('creator').value.trim(), optimize = format === 'vgm' && $('optimize').checked;
   const active = () => { if (run !== id) throw new DOMException('Cancelled', 'AbortError'); };
   setBusy(true); clearDownload(); $('tracks').replaceChildren(); $('log').textContent = '';
   $('progress').hidden = false; $('progress').value = 0; $('progress').max = 1;
-  const report = [`spc2vgm browser conversion`, `Source: ${files.map(file => file.name).join(', ')}`, `OPL4 RAM: ${ram} KiB`, `Playback: ${seconds || 'automatic'} seconds`, `Sample pruning: enabled`, `vgm_cmp: ${optimize ? 'enabled' : 'disabled'}`, ''];
+  const report = [`spc2vgm browser conversion`, `Source: ${files.map(file => file.name).join(', ')}`, `Output: ${format === 'vgm' ? 'OPL4 .vgm' : 'Furnace .fur'}`, `Playback: ${seconds || 'automatic'} seconds`];
+  if (format === 'vgm') report.push(`OPL4 RAM: ${ram} KiB`, 'Sample pruning: enabled', `vgm_cmp: ${optimize ? 'enabled' : 'disabled'}`);
+  report.push('');
   try {
     let tracks;
     if (files.length === 1 && !/\.spc$/i.test(files[0].name)) {
@@ -94,15 +108,18 @@ $('convert').addEventListener('click', async () => {
       $('status').textContent = `Converting ${index + 1} of ${tracks.length}: ${track.name}`; log(`\n--- ${track.name} ---`);
       let result;
       try {
-        result = await operation({ type: 'convert', name: safeName(track.name), bytes: track.bytes, ram, seconds, creator, optimize }, [track.bytes]); active();
+        const payload = { type: 'convert', name: safeName(track.name), bytes: track.bytes, format, seconds, creator };
+        if (format === 'vgm') { payload.ram = ram; payload.optimize = optimize; }
+        result = await operation(payload, [track.bytes]); active();
       } catch (error) {
         active(); failed++; rows[index].textContent = 'Failed'; report.push(`FAILED ${track.name}: ${error.message}`); log(error.message);
         $('progress').value = index + 1; continue;
       }
       outputSize += result.bytes.byteLength;
       if (outputSize > MAX_OUTPUT) throw new Error('Output exceeds the 512 MiB browser limit. Try fewer tracks or shorter playback.');
-      const base = safeName(track.name).replace(/\.spc$/i, ''); let name = `${base}.vgm`, suffix = 2;
-      while (usedNames.has(name.toLowerCase())) name = `${base} (${suffix++}).vgm`;
+      const ext = format === 'vgm' ? '.vgm' : '.fur';
+      const base = safeName(track.name).replace(/\.spc$/i, ''); let name = `${base}${ext}`, suffix = 2;
+      while (usedNames.has(name.toLowerCase())) name = `${base} (${suffix++})${ext}`;
       usedNames.add(name.toLowerCase());
       await zip.add(name, result.bytes); active();
       success++; rows[index].textContent = `${(result.bytes.byteLength / 1024).toFixed(0)} KiB · Done`;
@@ -110,11 +127,13 @@ $('convert').addEventListener('click', async () => {
     }
     if (!success) throw new Error('All tracks failed. Open the conversion log for details.');
     $('status').textContent = 'Preparing your ZIP…';
-    report.push('', `${success} converted, ${failed} failed.`, 'Output uses YMF278B/OPL4 and requires sufficient sample RAM.', 'SNES effects are approximated.');
+    report.push('', `${success} converted, ${failed} failed.`);
+    if (format === 'vgm') report.push('Output uses YMF278B/OPL4 and requires sufficient sample RAM.', 'SNES effects are approximated.');
+    else report.push('Output uses Furnace .fur and the native SNES S-DSP chip.', 'Raw BRR samples and DSP effects are preserved; active-at-capture voices restart with zero echo history.');
     await zip.add('_conversion-report.txt', new TextEncoder().encode(report.join('\n'))); active();
     downloadURL = URL.createObjectURL(zip.blob());
-    $('download').href = downloadURL; $('download').download = `${safeName(files[0].name).replace(/\.[^.]+$/, '')}-vgm.zip`; $('download').hidden = false;
-    $('status').textContent = `${success} track${success === 1 ? '' : 's'} converted${failed ? `; ${failed} failed — see the report` : ''}. Your VGM ZIP is ready.`;
+    $('download').href = downloadURL; $('download').download = `${safeName(files[0].name).replace(/\.[^.]+$/, '')}-${format}.zip`; $('download').textContent = format === 'vgm' ? 'Download VGM ZIP ↓' : 'Download Fur ZIP ↓'; $('download').hidden = false;
+    $('status').textContent = `${success} track${success === 1 ? '' : 's'} converted${failed ? `; ${failed} failed — see the report` : ''}. Your ${format === 'vgm' ? 'VGM' : 'Fur'} ZIP is ready.`;
   } catch (error) {
     if (error.name !== 'AbortError' && run === id) { $('status').textContent = error.message; log(error.stack || String(error)); }
   } finally { if (run === id) setBusy(false); }
