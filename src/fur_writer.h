@@ -38,6 +38,7 @@ struct FurModule {
 	std::string title, game, artist, creator = "spc2vgm";
 	std::string chipFlags;
 	float hz = 60.0988f;
+	uint8_t speed = 1;
 	uint16_t patLen = 256;
 	uint8_t hilightA = 4, hilightB = 16;
 	std::vector<FurSampleData> samples;

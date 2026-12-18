@@ -78,6 +78,7 @@ static unsigned default_jobs() {
 
 enum class OutputFormat { Fur, Vgm };
 enum class FurNoteMode { Normal, Raw };
+enum class FurTempoMode { Auto, Frame, Manual };
 
 struct Options {
 	fs::path input, output, manifest, batch, batch_output, manifest_output;
@@ -87,6 +88,8 @@ struct Options {
 	uint32_t opl4_ram_size = OPL4_DEFAULT_RAM_SIZE;
 	OutputFormat format = OutputFormat::Fur;
 	FurNoteMode fur_notes = FurNoteMode::Normal;
+	FurTempoMode fur_tempo = FurTempoMode::Auto;
+	double fur_tempo_bpm = 120.0;
 	std::vector<std::string> explicit_options;
 	bool auto_playback = false, no_loop_detect = false, header_gain_set = false, debug = false, wav = false, prune_samples = false;
 };
@@ -814,6 +817,252 @@ static void convert_vgm(const fs::path&in,const fs::path&out,const fs::path&csv,
 }
 static constexpr double FUR_SNES_FRAME_HZ = 60.0988;
 
+struct FurTempoGrid {
+	bool aligned = false;
+	double bpm = 0.0;
+	double unit_seconds = 0.0;
+	double row_seconds = 1.0 / FUR_SNES_FRAME_HZ;
+	double rows_per_second = FUR_SNES_FRAME_HZ;
+	uint8_t speed = 1, hilightA = 4, hilightB = 16;
+	int subdiv = 1;
+	std::string description = "frame grid";
+};
+
+static FurTempoGrid fur_frame_grid(std::string description = "frame grid") {
+	FurTempoGrid g;
+	g.description = std::move(description);
+	return g;
+}
+
+static FurTempoGrid fur_grid_from_unit(double unit_seconds, std::string source) {
+	FurTempoGrid g;
+	g.aligned = true;
+	g.unit_seconds = unit_seconds;
+	g.bpm = 15.0 / unit_seconds;
+	static constexpr int kSubdivs[] = {1, 2, 4, 8, 16};
+	int chosen = 16;
+	for (int s : kSubdivs) {
+		if (unit_seconds / double(s) <= 1.0 / FUR_SNES_FRAME_HZ + 1e-12) {
+			chosen = s;
+			break;
+		}
+	}
+	g.subdiv = chosen;
+	g.row_seconds = unit_seconds / double(chosen);
+	g.rows_per_second = 1.0 / g.row_seconds;
+	g.speed = 1;
+	g.hilightA = uint8_t(std::clamp(4 * chosen, 1, 255));
+	g.hilightB = uint8_t(std::clamp(16 * chosen, 1, 255));
+	std::ostringstream desc;
+	desc << source << " " << std::fixed << std::setprecision(1) << g.bpm << " BPM";
+	g.description = desc.str();
+	return g;
+}
+
+// Estimate a 16th-note unit from the onset lattice, adapting the key-on
+// lattice estimator used by vgm2151fur to SPC DSP traces (which run on the
+// 1.024 MHz SPC clock and have small driver jitter). Returns seconds per 16th.
+static std::optional<double> fur_estimate_tempo_unit(const std::vector<Write>& events) {
+	constexpr double RATE = 44100.0;
+	constexpr double scale = RATE / double(SPC_CLOCK);
+	std::array<std::vector<double>, 8> onsets;
+	std::array<int64_t, 8> last_clock{};
+	last_clock.fill(std::numeric_limits<int64_t>::min() / 2);
+	for (const Write& e : events) {
+		if (e.reg != 0x4c || e.value == 0) continue;
+		for (int v = 0; v < 8; ++v) {
+			if (!(e.value & (1 << v))) continue;
+			// A driver may write KON more than once for the same attack; merge
+			// same-frame-ish repeats so they do not look like rhythmic intervals.
+			if (e.clock - last_clock[v] <= int64_t(SPC_CLOCK / 200)) continue;
+			last_clock[v] = e.clock;
+			onsets[v].push_back(double(e.clock) * scale);
+		}
+	}
+	std::vector<double> deltas;
+	for (const auto& o : onsets)
+		for (size_t i = 1; i < o.size(); ++i) {
+			const double d = o[i] - o[i - 1];
+			if (d > 0.0 && d <= 20000.0) deltas.push_back(d);
+		}
+	if (deltas.size() < 24) return std::nullopt;
+
+	auto median = [](std::vector<double> v) {
+		std::sort(v.begin(), v.end());
+		return v[v.size() / 2];
+	};
+	auto bucketed_mode = [](const std::vector<double>& vals) -> double {
+		std::map<long long, std::pair<int, size_t>> counts;
+		for (size_t i = 0; i < vals.size(); ++i) {
+			const long long key = std::llround(vals[i] / 4.0);
+			auto& item = counts[key];
+			if (item.first == 0) item.second = i;
+			++item.first;
+		}
+		long long best_key = 0;
+		int best_count = -1;
+		size_t best_first = std::numeric_limits<size_t>::max();
+		for (const auto& [key, item] : counts) {
+			if (item.first > best_count ||
+				(item.first == best_count && item.second < best_first)) {
+				best_key = key;
+				best_count = item.first;
+				best_first = item.second;
+			}
+		}
+		return double(best_key) * 4.0;
+	};
+	auto refine_unit = [&](double guess) {
+		std::vector<double> usable;
+		for (double d : deltas)
+			if (d >= 0.6 * guess) usable.push_back(d);
+		if (usable.size() < 8) usable = deltas;
+		std::map<double, int> weights;
+		for (double d : usable) ++weights[d];
+		auto cost = [&](double t) {
+			double total = 0.0;
+			for (const auto& [d, n] : weights) {
+				const double k = std::max(1.0, std::round(d / t));
+				const double r = d - k * t;
+				total += double(n) * r * r / k;
+			}
+			return total;
+		};
+		double best = guess, best_cost = cost(guess);
+		const double lo = guess * 0.9, hi = guess * 1.1;
+		for (int i = 0; i <= 400; ++i) {
+			const double t = lo + (hi - lo) * double(i) / 400.0;
+			const double c = cost(t);
+			if (c < best_cost) { best_cost = c; best = t; }
+		}
+		const double lo2 = best * 0.995, hi2 = best * 1.005;
+		for (int i = 0; i <= 200; ++i) {
+			const double t = lo2 + (hi2 - lo2) * double(i) / 200.0;
+			const double c = cost(t);
+			if (c < best_cost) { best_cost = c; best = t; }
+		}
+		return best;
+	};
+	auto coverage = [&](double t) {
+		size_t good = 0;
+		for (double d : deltas) {
+			const double k = std::max(1.0, std::round(d / t));
+			if (std::abs(d - k * t) <= 0.10 * k * t) ++good;
+		}
+		return double(good) / double(deltas.size());
+	};
+
+	std::set<double> candidates;
+	for (const auto& o : onsets) {
+		std::vector<double> ds;
+		for (size_t i = 1; i < o.size(); ++i) {
+			const double d = o[i] - o[i - 1];
+			if (d > 0.0 && d <= 20000.0) ds.push_back(d);
+		}
+		if (ds.size() < 8) continue;
+		candidates.insert(bucketed_mode(ds));
+		candidates.insert(median(ds));
+	}
+	candidates.insert(bucketed_mode(deltas));
+
+	// Reasonable quarter-note range for the measured 16th: 35..300 BPM.
+	const double min_unit = RATE * 15.0 / 300.0;
+	const double max_unit = RATE * 15.0 / 35.0;
+	std::vector<std::pair<double, double>> scored;
+	for (double c : candidates) {
+		if (!(c > 0.0)) continue;
+		const double t = refine_unit(c);
+		if (t < min_unit || t > max_unit) continue;
+		scored.emplace_back(t, coverage(t));
+	}
+	if (scored.empty()) return std::nullopt;
+	std::vector<std::pair<double, double>> ok;
+	for (const auto& item : scored)
+		if (item.second >= 0.70) ok.push_back(item);
+	if (ok.empty()) return std::nullopt;
+	double best_cov = 0.0;
+	for (const auto& item : ok) best_cov = std::max(best_cov, item.second);
+	std::vector<std::pair<double, double>> near;
+	for (const auto& item : ok)
+		if (item.second >= best_cov - 0.15) near.push_back(item);
+	double unit = near.front().first;
+	for (const auto& item : near) unit = std::max(unit, item.first);
+	// Least-squares refinement against the intervals that fit the selected
+	// lattice. This removes the bias from ornament/fast notes that occupy only
+	// a few of the measured deltas and keeps long songs aligned over time.
+	for (int iter = 0; iter < 4; ++iter) {
+		double num = 0.0, den = 0.0;
+		size_t used = 0;
+		for (double d : deltas) {
+			const double k = std::max(1.0, std::round(d / unit));
+			if (std::abs(d - k * unit) <= 0.15 * k * unit) {
+				num += k * d;
+				den += k * k;
+				++used;
+			}
+		}
+		if (used < 8 || den <= 0.0) break;
+		unit = num / den;
+	}
+	// Delta fitting is sensitive to driver jitter and ornament notes. Refine
+	// again using phase coherence of each voice against the 16th-note lattice;
+	// a driver's note writes repeat at a stable phase even when individual
+	// interval lengths jitter.
+	auto phase_score = [&](double candidate) {
+		double score = 0.0;
+		for (const auto& o : onsets) {
+			if (o.empty()) continue;
+			double s = 0.0, c = 0.0;
+			for (double t : o) {
+				const double phase = std::fmod(t, candidate);
+				const double a = 2.0 * 3.14159265358979323846 * phase / candidate;
+				s += std::sin(a);
+				c += std::cos(a);
+			}
+			score += std::sqrt(s * s + c * c) / double(o.size());
+		}
+		return score;
+	};
+	double best_unit = unit;
+	double best_score = phase_score(unit);
+	const double lo = unit * 0.94, hi = unit * 1.06;
+	for (int i = 0; i <= 120; ++i) {
+		const double candidate = lo + (hi - lo) * double(i) / 120.0;
+		const double score = phase_score(candidate);
+		if (score > best_score) { best_score = score; best_unit = candidate; }
+	}
+	const double lo2 = best_unit * 0.995, hi2 = best_unit * 1.005;
+	for (int i = 0; i <= 120; ++i) {
+		const double candidate = lo2 + (hi2 - lo2) * double(i) / 120.0;
+		const double score = phase_score(candidate);
+		if (score > best_score) { best_score = score; best_unit = candidate; }
+	}
+	unit = best_unit;
+	return unit / RATE;
+}
+
+static FurTempoGrid fur_choose_tempo_grid(const std::vector<Write>& events, const Options& opt) {
+	if (opt.fur_tempo == FurTempoMode::Frame) return fur_frame_grid("frame grid");
+	if (opt.fur_tempo == FurTempoMode::Manual)
+		return fur_grid_from_unit(15.0 / opt.fur_tempo_bpm, "manual tempo");
+	if (auto unit = fur_estimate_tempo_unit(events))
+		return fur_grid_from_unit(*unit, "auto tempo");
+	return fur_frame_grid("frame grid (auto tempo not detected)");
+}
+
+static void fur_coarsen_grid_to_limit(FurTempoGrid& grid, double seconds) {
+	if (!grid.aligned || grid.unit_seconds <= 0.0) return;
+	const int64_t max_rows = int64_t(256) * 256 - 1;
+	while (grid.subdiv > 1 &&
+		std::llround(seconds * grid.rows_per_second) > max_rows) {
+		grid.subdiv /= 2;
+		grid.row_seconds = grid.unit_seconds / double(grid.subdiv);
+		grid.rows_per_second = 1.0 / grid.row_seconds;
+		grid.hilightA = uint8_t(std::clamp(4 * grid.subdiv, 1, 255));
+		grid.hilightB = uint8_t(std::clamp(16 * grid.subdiv, 1, 255));
+	}
+}
+
 struct FurParsedSample {
 	int start = 0, loop = 0;
 	uint32_t samples = 0;
@@ -827,10 +1076,16 @@ static int fur_pan_value(uint8_t raw) {
 	return std::min(254, 2 * std::abs(v));
 }
 
-static uint8_t fur_invert_value(uint8_t raw_l, uint8_t raw_r) {
+static int fur_pan_value_scaled(uint8_t raw, uint8_t direct_gain) {
+	const int base = fur_pan_value(raw);
+	if (direct_gain >= 127) return base;
+	return std::clamp<int>(int(std::lround(double(base) * double(direct_gain) / 127.0)), 0, 254);
+}
+
+static uint8_t fur_invert_value_scaled(uint8_t raw_l, uint8_t raw_r, int pan_l, int pan_r) {
 	const int l = signed8(raw_l), r = signed8(raw_r);
-	const bool inv_l = l < 0 && fur_pan_value(raw_l) > 0;
-	const bool inv_r = r < 0 && fur_pan_value(raw_r) > 0;
+	const bool inv_l = l < 0 && pan_l > 0;
+	const bool inv_r = r < 0 && pan_r > 0;
 	return uint8_t((inv_l ? 0x10 : 0) | (inv_r ? 0x01 : 0));
 }
 
@@ -858,11 +1113,13 @@ static void convert_fur(const fs::path& in, const fs::path& out, const Options& 
 		return a.clock < b.clock;
 	});
 
-	auto row_for = [](int64_t clock) -> int64_t {
-		const int64_t row = std::llround(double(clock) * FUR_SNES_FRAME_HZ / double(SPC_CLOCK));
+	FurTempoGrid grid = fur_choose_tempo_grid(events, opt);
+	fur_coarsen_grid_to_limit(grid, seconds);
+	auto row_for = [&](int64_t clock) -> int64_t {
+		const int64_t row = std::llround(double(clock) * grid.rows_per_second / double(SPC_CLOCK));
 		return std::max<int64_t>(0, row);
 	};
-	int64_t last_row = std::max<int64_t>(0, std::llround(seconds * FUR_SNES_FRAME_HZ));
+	int64_t last_row = std::max<int64_t>(0, std::llround(seconds * grid.rows_per_second));
 	for (const auto& w : events) last_row = std::max(last_row, row_for(w.clock));
 	if (last_row + 1 > int64_t(256) * 256) {
 		const int64_t needed = (last_row + 1 + 255) / 256;
@@ -882,7 +1139,7 @@ static void convert_fur(const fs::path& in, const fs::path& out, const Options& 
 	const bool has_loop = loop.has_value();
 	int64_t loop_row = 0;
 	if (has_loop) {
-		loop_row = int64_t(std::llround(*loop * FUR_SNES_FRAME_HZ));
+		loop_row = int64_t(std::llround(*loop * grid.rows_per_second));
 		loop_row = std::clamp<int64_t>(loop_row, 0, last_row);
 	}
 	if (has_loop && loop_row > 0) {
@@ -908,10 +1165,11 @@ static void convert_fur(const fs::path& in, const fs::path& out, const Options& 
 	song.game = tags.game;
 	song.artist = tags.artist;
 	song.creator = opt.creator;
-	song.hz = float(FUR_SNES_FRAME_HZ);
+	song.hz = float(grid.rows_per_second);
+	song.speed = grid.speed;
 	song.patLen = 256;
-	song.hilightA = 4;
-	song.hilightB = 16;
+	song.hilightA = grid.hilightA;
+	song.hilightB = grid.hilightB;
 
 	const size_t orders_len = spans.size();
 	song.orders.assign(8, std::vector<int>(orders_len));
@@ -1015,62 +1273,75 @@ static void convert_fur(const fs::path& in, const fs::path& out, const Options& 
 		return module_idx;
 	};
 
+	struct FurEnvState {
+		bool useEnv = true;
+		uint8_t gainMode = 0, gain = 127, a = 15, d = 7, s = 7, r = 0;
+	};
+	auto normalize_instrument_state = [](FurEnvState state) {
+		if (state.useEnv) {
+			state.gainMode = 0;
+			state.gain = 127;
+		} else if (state.gainMode == 0) {
+			// Direct gain is an amplitude value, not an instrument shape. Fold
+			// it into the output panning effects so one instrument can serve
+			// every note using this sample.
+			state.gain = 127;
+			state.a = 15; state.d = 7; state.s = 7; state.r = 0;
+		} else {
+			state.a = 15; state.d = 7; state.s = 7; state.r = 0;
+		}
+		return state;
+	};
 	std::map<std::tuple<size_t, bool, uint8_t, uint8_t, uint8_t, uint8_t, uint8_t, uint8_t>, int> instrument_map;
-	auto add_instrument = [&](FurInstrumentData ins) -> int {
-		const auto key = std::make_tuple(size_t(ins.sample), ins.useEnv, ins.gainMode, ins.gain, ins.a, ins.d, ins.s, ins.r);
+	std::vector<FurEnvState> instrument_base;
+	auto add_instrument_for_sample = [&](size_t sample_idx, const FurEnvState& requested) -> int {
+		const FurEnvState base = normalize_instrument_state(requested);
+		const auto key = std::make_tuple(sample_idx, base.useEnv, base.gainMode, base.gain,
+			base.a, base.d, base.s, base.r);
 		auto it = instrument_map.find(key);
 		if (it != instrument_map.end()) return it->second;
 		if (song.instruments.size() >= 256)
 			throw std::runtime_error("Fur supports at most 256 instruments");
+		FurInstrumentData ins;
+		ins.sample = uint16_t(sample_idx);
+		ins.useEnv = base.useEnv;
+		ins.gainMode = base.gainMode;
+		ins.gain = base.gain;
+		ins.a = base.a;
+		ins.d = base.d;
+		ins.s = base.s;
+		ins.r = base.r;
 		char ins_name[32];
 		std::snprintf(ins_name, sizeof(ins_name), "I%03d", int(song.instruments.size()));
 		ins.name = ins_name;
 		const int idx = int(song.instruments.size());
 		song.instruments.push_back(std::move(ins));
+		instrument_base.push_back(base);
 		instrument_map.emplace(key, idx);
 		return idx;
 	};
 
+	int max_delay = initial_dsp[0x7d] & 0x0f;
+	for (const auto& e : events)
+		if (e.reg < 0x80 && e.reg == 0x7d) max_delay = std::max(max_delay, int(e.value & 0x0f));
+	max_delay = std::clamp(max_delay, 0, 15);
+
 	std::array<uint8_t, 128> regs = initial_dsp;
 	std::array<uint8_t, 128> row0_regs{};
 	bool got_row0 = false;
-
-	auto instrument_from_regs = [&](int v, size_t sample_idx) -> FurInstrumentData {
-		FurInstrumentData ins;
-		ins.sample = uint16_t(sample_idx);
-		const uint8_t adsr1 = regs[v * 16 + 5], adsr2 = regs[v * 16 + 6], gain_reg = regs[v * 16 + 7];
-		ins.a = adsr1 & 15;
-		ins.d = (adsr1 >> 4) & 7;
-		ins.s = (adsr2 >> 5) & 7;
-		ins.r = adsr2 & 31;
-		if (adsr1 & 0x80) {
-			ins.useEnv = true;
-			ins.gainMode = 0;
-			ins.gain = 127;
-		} else {
-			ins.useEnv = false;
-			if (!(gain_reg & 0x80)) {
-				ins.gainMode = 0;
-				ins.gain = gain_reg & 0x7f;
-			} else {
-				const uint8_t mode = (gain_reg >> 5) & 3;
-				ins.gainMode = mode == 0 ? 4 : mode == 1 ? 5 : mode == 2 ? 6 : 7;
-				ins.gain = gain_reg & 0x1f;
-			}
-		}
-		return ins;
-	};
-
-	struct FurEnvState {
-		bool useEnv = true;
-		uint8_t gainMode = 0, gain = 127, a = 15, d = 7, s = 7, r = 0;
-	};
 	std::array<bool, 8> sounding{}, initial_direct{}, legato{}, env_state_valid{};
 	std::array<uint8_t, 8> last_envx{};
 	std::array<int, 8> last_pitch{}, emitted_pan_l{}, emitted_pan_r{}, last_note_ins{};
 	last_note_ins.fill(-1);
+	// Platform reset starts at panL/panR=127; effect 81xx/82xx is doubled by
+	// the SNES panning dispatch, so the equivalent effect value is 254.
+	emitted_pan_l.fill(254);
+	emitted_pan_r.fill(254);
 	std::array<uint8_t, 8> emitted_invert{}, emitted_fir{};
+	emitted_invert.fill(0);
 	std::array<bool, 8> emitted_noise{}, emitted_echo_bit{}, emitted_mod{};
+	std::array<uint8_t, 8> direct_gain{};
+	direct_gain.fill(127);
 	std::array<FurEnvState, 8> cur_env{};
 	struct FurNormalNoteRef { FurCell* cell; int sample; int channel; int64_t row; uint32_t pitch; };
 	std::array<int, 8> voice_sample{};
@@ -1177,6 +1448,17 @@ static void convert_fur(const fs::path& in, const fs::path& out, const Options& 
 					if (cur_env[v].s != target.s) set_local(v, 0x22, target.s);
 					if (cur_env[v].r != target.r) set_local(v, 0x23, target.r);
 				}
+			} else if (target.gainMode == 0) {
+				// Direct gain is represented in the panning/volume effects so it
+				// survives instrument reloads on note-on. Keep the instrument's
+				// channel gain at full scale.
+				const bool entering = !env_state_valid[v] || cur_env[v].useEnv || cur_env[v].gainMode != 0;
+				if (entering) set_local(v, 0x15, 0x01);
+				if (entering || cur_env[v].gain != 127) set_local(v, 0x16, 127);
+				cur_env[v] = target;
+				cur_env[v].gain = 127;
+				env_state_valid[v] = true;
+				return;
 			} else {
 				const uint8_t mode_fx = target.gainMode == 0 ? 1 : target.gainMode == 4 ? 2 :
 					target.gainMode == 5 ? 3 : target.gainMode == 6 ? 4 : 5;
@@ -1193,6 +1475,10 @@ static void convert_fur(const fs::path& in, const fs::path& out, const Options& 
 			cur_env[v] = target;
 			env_state_valid[v] = true;
 		};
+		for (int v = 0; v < 8; ++v) {
+			const FurEnvState state = env_from_regs(v);
+			direct_gain[v] = (!state.useEnv && state.gainMode == 0) ? state.gain : 127;
+		}
 		std::vector<FurEffect> globals;
 		auto add_global = [&](uint8_t code, uint8_t value) {
 			globals.push_back({code, value});
@@ -1200,24 +1486,19 @@ static void convert_fur(const fs::path& in, const fs::path& out, const Options& 
 
 		const bool row0 = (r == 0);
 		if (row0) {
+			// Furnace's SNES reset already has pan 127/127, no invert, no
+			// toggles, and the echo/FIR state from the chip flags. Only emit
+			// row-0 effects where the snapshot actually differs from those
+			// defaults; this preserves effect slots for instrument/gain
+			// variations on the first row.
 			for (int v = 0; v < 8; ++v) {
-				const int pan_l = fur_pan_value(regs[v * 16 + 0]);
-				const int pan_r = fur_pan_value(regs[v * 16 + 1]);
-				const uint8_t inv = fur_invert_value(regs[v * 16 + 0], regs[v * 16 + 1]);
-				set_local(v, 0x81, uint8_t(pan_l));
-				set_local(v, 0x82, uint8_t(pan_r));
-				set_local(v, 0x14, inv);
-				emitted_pan_l[v] = pan_l;
-				emitted_pan_r[v] = pan_r;
-				emitted_invert[v] = inv;
 				const bool noise = (regs[0x3d] >> v) & 1;
 				const bool echo = (regs[0x4d] >> v) & 1;
 				const bool mod = (regs[0x2d] >> v) & 1;
-				set_local(v, 0x11, noise ? 1 : 0);
-				set_local(v, 0x12, echo ? 1 : 0);
-				set_local(v, 0x13, mod ? 1 : 0);
+				if (noise) set_local(v, 0x11, 1);
+				if (mod) set_local(v, 0x13, 1);
 				emitted_noise[v] = noise;
-				emitted_echo_bit[v] = echo;
+				emitted_echo_bit[v] = echo; // chip flag echoMask initializes this
 				emitted_mod[v] = mod;
 			}
 			const bool echo_on = !(regs[0x6c] & 0x20);
@@ -1229,18 +1510,14 @@ static void convert_fur(const fs::path& in, const fs::path& out, const Options& 
 			emitted_noise_freq = regs[0x6c] & 0x1f;
 			emitted_dry_l = regs[0x0c];
 			emitted_dry_r = regs[0x1c];
-			add_global(0x18, echo_on ? 1 : 0);
-			add_global(0x19, emitted_delay);
-			add_global(0x1a, emitted_echo_l);
-			add_global(0x1b, emitted_echo_r);
-			add_global(0x1c, emitted_feedback);
-			add_global(0x1d, emitted_noise_freq);
-			add_global(0x1e, emitted_dry_l);
-			add_global(0x1f, emitted_dry_r);
-			for (int i = 0; i < 8; ++i) {
+			for (int i = 0; i < 8; ++i)
 				emitted_fir[i] = regs[0x0f + (i << 4)];
-				add_global(uint8_t(0x30 + i), emitted_fir[i]);
-			}
+			// echoDelay is reserved at max_delay in the chip flags; set the
+			// snapshot's actual delay only when it differs.
+			if (emitted_delay != uint8_t(max_delay)) add_global(0x19, emitted_delay);
+			if (emitted_noise_freq != 0) add_global(0x1d, emitted_noise_freq);
+			if (emitted_dry_l != 127) add_global(0x1e, emitted_dry_l);
+			if (emitted_dry_r != 127) add_global(0x1f, emitted_dry_r);
 		} else {
 			const bool echo_on = !(regs[0x6c] & 0x20);
 			if (echo_on != emitted_echo_on) {
@@ -1285,21 +1562,6 @@ static void convert_fur(const fs::path& in, const fs::path& out, const Options& 
 				}
 			}
 			for (int v = 0; v < 8; ++v) {
-				const int pan_l = fur_pan_value(regs[v * 16 + 0]);
-				const int pan_r = fur_pan_value(regs[v * 16 + 1]);
-				const uint8_t inv = fur_invert_value(regs[v * 16 + 0], regs[v * 16 + 1]);
-				if (pan_l != emitted_pan_l[v]) {
-					emitted_pan_l[v] = pan_l;
-					set_local(v, 0x81, uint8_t(pan_l));
-				}
-				if (pan_r != emitted_pan_r[v]) {
-					emitted_pan_r[v] = pan_r;
-					set_local(v, 0x82, uint8_t(pan_r));
-				}
-				if (inv != emitted_invert[v]) {
-					emitted_invert[v] = inv;
-					set_local(v, 0x14, inv);
-				}
 				const bool noise = (regs[0x3d] >> v) & 1;
 				if (noise != emitted_noise[v]) {
 					emitted_noise[v] = noise;
@@ -1335,9 +1597,9 @@ static void convert_fur(const fs::path& in, const fs::path& out, const Options& 
 			int pitch = (regs[v * 16 + 2] | ((regs[v * 16 + 3] & 0x3f) << 8)) & 0x3fff;
 			pitch = std::clamp(pitch, 1, 0x3fff);
 			const size_t sample_idx = resolve_sample(regs[0x5d], regs[v * 16 + 4], v, r);
-			FurInstrumentData ins = instrument_from_regs(v, sample_idx);
-			const int ins_idx = add_instrument(ins);
-			const FurEnvState instrument_env{ins.useEnv, ins.gainMode, ins.gain, ins.a, ins.d, ins.s, ins.r};
+			const FurEnvState target_env = env_from_regs(v);
+			direct_gain[v] = (!target_env.useEnv && target_env.gainMode == 0) ? target_env.gain : 127;
+			const int ins_idx = add_instrument_for_sample(sample_idx, target_env);
 			FurCell& cell = cell_at_row(r, v);
 			emit_note_cell(cell, uint32_t(pitch), int(sample_idx), v, r);
 			cell.instrument = ins_idx;
@@ -1349,15 +1611,14 @@ static void convert_fur(const fs::path& in, const fs::path& out, const Options& 
 			sounding[v] = true;
 			initial_direct[v] = false;
 			last_pitch[v] = pitch;
-			// Furnace SNES only reloads DivInstrumentSNES state on a note-on when
-			// the instrument column changed. A same-instrument retrigger keeps any
-			// 15xx/16xx state left by the previous note, so restore it explicitly.
+			// Instruments are normalized to one base state per sample. Furnace
+			// only reloads instrument state when the instrument column changes, so
+			// restore/reconcile envelope and gain differences via effects.
 			if (last_note_ins[v] != ins_idx) {
-				cur_env[v] = instrument_env;
+				cur_env[v] = instrument_base[size_t(ins_idx)];
 				env_state_valid[v] = true;
-			} else {
-				apply_env_target(v, instrument_env);
 			}
+			apply_env_target(v, target_env);
 			last_note_ins[v] = ins_idx;
 		}
 
@@ -1368,20 +1629,21 @@ static void convert_fur(const fs::path& in, const fs::path& out, const Options& 
 				int pitch = (initial_dsp[v * 16 + 2] | ((initial_dsp[v * 16 + 3] & 0x3f) << 8)) & 0x3fff;
 				pitch = std::clamp(pitch, 1, 0x3fff);
 				const uint8_t envx = envx_seen[v] ? envx_first[v] : initial_dsp[v * 16 + 8];
-				FurInstrumentData ins;
+				FurEnvState target_env;
 				bool direct_mode;
 				if (env_write_row[v]) {
-					ins = instrument_from_regs(v, sample_idx);
+					target_env = env_from_regs(v);
+					direct_gain[v] = (!target_env.useEnv && target_env.gainMode == 0) ? target_env.gain : 127;
 					direct_mode = false;
 				} else {
-					ins.sample = uint16_t(sample_idx);
-					ins.useEnv = false;
-					ins.gainMode = 0;
-					ins.gain = envx;
-					ins.a = 15; ins.d = 7; ins.s = 7; ins.r = 0;
+					target_env.useEnv = false;
+					target_env.gainMode = 0;
+					target_env.gain = envx;
+					target_env.a = 15; target_env.d = 7; target_env.s = 7; target_env.r = 0;
+					direct_gain[v] = envx;
 					direct_mode = true;
 				}
-				const int ins_idx = add_instrument(ins);
+				const int ins_idx = add_instrument_for_sample(sample_idx, target_env);
 				FurCell& cell = cell_at_row(r, v);
 				emit_note_cell(cell, uint32_t(pitch), int(sample_idx), v, r);
 				cell.instrument = ins_idx;
@@ -1389,8 +1651,9 @@ static void convert_fur(const fs::path& in, const fs::path& out, const Options& 
 				sounding[v] = true;
 				last_pitch[v] = pitch;
 				initial_direct[v] = direct_mode;
-				cur_env[v] = FurEnvState{ins.useEnv, ins.gainMode, ins.gain, ins.a, ins.d, ins.s, ins.r};
+				cur_env[v] = instrument_base[size_t(ins_idx)];
 				env_state_valid[v] = true;
+				apply_env_target(v, target_env);
 				last_note_ins[v] = ins_idx;
 				if (direct_mode) last_envx[v] = envx;
 			}
@@ -1455,15 +1718,15 @@ static void convert_fur(const fs::path& in, const fs::path& out, const Options& 
 			if (initial_direct[v]) {
 				if (env_write_row[v]) {
 					initial_direct[v] = false;
-					if (!fast_silence_row[v]) apply_env_target(v, env_from_regs(v));
+					if (!fast_silence_row[v]) {
+						const FurEnvState target = env_from_regs(v);
+						direct_gain[v] = (!target.useEnv && target.gainMode == 0) ? target.gain : 127;
+						apply_env_target(v, target);
+					}
 				} else if (envx_seen[v]) {
 					const uint8_t new_env = envx_final[v] & 0x7f;
 					if (new_env != last_envx[v]) {
-						set_local(v, 0x15, 0x01);
-						set_local(v, 0x16, new_env);
-						cur_env[v].useEnv = false;
-						cur_env[v].gainMode = 0;
-						cur_env[v].gain = new_env;
+						direct_gain[v] = new_env;
 						last_envx[v] = new_env;
 						if (new_env == 0) {
 							initial_direct[v] = false;
@@ -1477,6 +1740,7 @@ static void convert_fur(const fs::path& in, const fs::path& out, const Options& 
 				}
 			} else if (env_write_row[v] && sounding[v] && !fast_silence_row[v]) {
 				const FurEnvState target = env_from_regs(v);
+				direct_gain[v] = (!target.useEnv && target.gainMode == 0) ? target.gain : 127;
 				// Instrument state owns ADSR definitions. Only retain genuine
 				// non-terminal gain-mode changes as runtime effects.
 				if (!target.useEnv) apply_env_target(v, target);
@@ -1489,6 +1753,27 @@ static void convert_fur(const fs::path& in, const fs::path& out, const Options& 
 				}
 			}
 			if (envx_seen[v] && envx_final[v] == 0 && !kon_row[v]) sounding[v] = false;
+		}
+
+		// Emit channel volume/pan + invert after all per-voice envelope/gain
+		// updates. Direct gain is folded into this effective amplitude so it
+		// survives Furnace's instrument reload on note-on.
+		for (int v = 0; v < 8; ++v) {
+			const int pan_l = fur_pan_value_scaled(regs[v * 16 + 0], direct_gain[v]);
+			const int pan_r = fur_pan_value_scaled(regs[v * 16 + 1], direct_gain[v]);
+			const uint8_t inv = fur_invert_value_scaled(regs[v * 16 + 0], regs[v * 16 + 1], pan_l, pan_r);
+			if (pan_l != emitted_pan_l[v]) {
+				emitted_pan_l[v] = pan_l;
+				set_local(v, 0x81, uint8_t(pan_l));
+			}
+			if (pan_r != emitted_pan_r[v]) {
+				emitted_pan_r[v] = pan_r;
+				set_local(v, 0x82, uint8_t(pan_r));
+			}
+			if (inv != emitted_invert[v]) {
+				emitted_invert[v] = inv;
+				set_local(v, 0x14, inv);
+			}
 		}
 
 		size_t total_effects = globals.size();
@@ -1595,10 +1880,6 @@ static void convert_fur(const fs::path& in, const fs::path& out, const Options& 
 		song.effectCols[ch] = uint8_t(std::max<size_t>(1, max_fx));
 	}
 
-	int max_delay = initial_dsp[0x7d] & 0x0f;
-	for (const auto& e : events)
-		if (e.reg < 0x80 && e.reg == 0x7d) max_delay = std::max(max_delay, int(e.value & 0x0f));
-	max_delay = std::clamp(max_delay, 0, 15);
 	uint64_t used = 0x400 + 8 * 4 + 8 * 9 * 16 + uint64_t(song.samples.size()) * 4;
 	for (const auto& s : song.samples) used += s.brr.size();
 	const uint64_t capacity = uint64_t(0xf800 - max_delay * 2048);
@@ -1628,7 +1909,7 @@ static void convert_fur(const fs::path& in, const fs::path& out, const Options& 
 			<< song.instruments.size() << " instruments, " << (last_row + 1) << " rows, "
 			<< seconds << " seconds";
 		if (has_loop) std::cout << ", loop " << *loop << "s";
-		std::cout << ")\n";
+		std::cout << ", " << grid.description << ")\n";
 	}
 }
 
@@ -1665,8 +1946,8 @@ static void debug_export(const fs::path& input, const Options& opt)
 	}
 }
 static void usage(const char* n) {
-	std::cerr << "usage: " << n << " input.spc [-o output.fur] [--format fur|vgm] [--fur-notes normal|raw] [--creator NAME] [--playback SECONDS] [--fallback-seconds N] [--max-samples N] [--auto-playback] [--no-loop-detect] [--jobs N]\n"
-		<< "       " << n << " --batch DIR [--format fur|vgm] [--batch-output DIR] [--creator NAME] [--jobs N]\n"
+	std::cerr << "usage: " << n << " input.spc [-o output.fur] [--format fur|vgm] [--fur-notes normal|raw] [--tempo auto|frame|BPM] [--creator NAME] [--playback SECONDS] [--fallback-seconds N] [--max-samples N] [--auto-playback] [--no-loop-detect] [--jobs N]\n"
+		<< "       " << n << " --batch DIR [--format fur|vgm] [--batch-output DIR] [--creator NAME] [--tempo auto|frame|BPM] [--jobs N]\n"
 		<< "       " << n << " --format vgm input.spc [-o output.vgm] [--wav] [--manifest file.csv] [--auto-playback] [--prune-samples] [--opl4-ram-kib N] [--playback-gain-db N] [--hardware-gain-db N] [--minimum-tl N] [--solo-voice N] [--jobs N]\n"
 		<< "       " << n << " --debug input.spc [--playback SECONDS] [--prune-samples] [--opl4-ram-kib N] [--jobs N]\n"
 		<< "       " << n << " --batch DIR [--format vgm] [--batch-output DIR] [--creator NAME] [--manifest-output DIR] [--prune-samples] [--opl4-ram-kib N] [--jobs N]\n"
@@ -1694,6 +1975,24 @@ static Options parse(int ac, char** av) {
 			if (m == "normal") o.fur_notes = FurNoteMode::Normal;
 			else if (m == "raw") o.fur_notes = FurNoteMode::Raw;
 			else throw std::runtime_error("--fur-notes must be normal or raw");
+		}
+		else if (a == "--tempo") {
+			mark();
+			const std::string m = value();
+			if (m == "auto") o.fur_tempo = FurTempoMode::Auto;
+			else if (m == "frame") o.fur_tempo = FurTempoMode::Frame;
+			else {
+				try {
+					size_t used = 0;
+					const double bpm = std::stod(m, &used);
+					if (used != m.size() || !std::isfinite(bpm) || bpm < 1.0 || bpm > 1000.0)
+						throw std::invalid_argument("out of range");
+					o.fur_tempo = FurTempoMode::Manual;
+					o.fur_tempo_bpm = bpm;
+				} catch (...) {
+					throw std::runtime_error("--tempo must be auto, frame, or a BPM between 1 and 1000");
+				}
+			}
 		}
 		else if (a == "--manifest") { mark(); o.manifest = value(); }
 		else if (a == "--batch") { mark(); o.batch = value(); }
@@ -1735,8 +2034,11 @@ static Options parse(int ac, char** av) {
 		for (const char* opt : vgm_only)
 			if (std::find(o.explicit_options.begin(), o.explicit_options.end(), opt) != o.explicit_options.end())
 				throw std::runtime_error(std::string("--format fur cannot be used with ") + opt);
-	} else if (std::find(o.explicit_options.begin(), o.explicit_options.end(), "--fur-notes") != o.explicit_options.end()) {
-		throw std::runtime_error("--format vgm cannot be used with --fur-notes");
+	} else {
+		if (std::find(o.explicit_options.begin(), o.explicit_options.end(), "--fur-notes") != o.explicit_options.end())
+			throw std::runtime_error("--format vgm cannot be used with --fur-notes");
+		if (std::find(o.explicit_options.begin(), o.explicit_options.end(), "--tempo") != o.explicit_options.end())
+			throw std::runtime_error("--format vgm cannot be used with --tempo");
 	}
 	return o;
 }

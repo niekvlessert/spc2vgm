@@ -144,8 +144,8 @@ std::vector<uint8_t> write_fur(const FurModule& song) {
 
 	const size_t info_size_off = b.begin_block("INFO");
 	b.u8(0); // timebase - 1
-	b.u8(1); // speed 1
-	b.u8(1); // speed 2
+	b.u8(song.speed ? song.speed : 1); // speed 1
+	b.u8(song.speed ? song.speed : 1); // speed 2
 	b.u8(1); // arpeggio length
 	b.f32(song.hz);
 	b.u16(song.patLen);

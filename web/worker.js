@@ -27,6 +27,7 @@ self.onmessage = async ({ data }) => {
         const furNotes = data.furNotes || 'normal';
         if (furNotes !== 'normal' && furNotes !== 'raw') throw new Error(`Unknown Fur note mode: ${furNotes}`);
         args.push('--fur-notes', furNotes);
+        if (data.tempo) args.push('--tempo', String(data.tempo));
       } else {
         args.push('--auto-playback', '--prune-samples', '--opl4-ram-kib', String(data.ram ?? 256));
       }

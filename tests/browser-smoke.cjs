@@ -47,6 +47,8 @@ function zipEntries(buffer) {
     await page.goto(`http://127.0.0.1:${server.address().port}/spc2vgm/`);
     await page.screenshot({ path: path.join(fixtures, 'browser-desktop.png'), fullPage: true });
     assert.equal(await page.locator('#fur-notes-label').isVisible(), true);
+    assert.equal(await page.locator('#fur-tempo-label').isVisible(), true);
+    assert.equal(await page.locator('#fur-bpm-label').isVisible(), false);
     assert.equal(await page.locator('#ram-label').isVisible(), false);
     assert.equal(await page.locator('#optimize-label').isVisible(), false);
     await page.locator('#files').setInputFiles(path.join(fixtures, 'soundtrack.rsn'));
@@ -64,6 +66,7 @@ function zipEntries(buffer) {
     // Explicit VGM mode keeps the OPL4 optimizer and -vgm.zip naming.
     await page.locator('#format').selectOption('vgm');
     assert.equal(await page.locator('#fur-notes-label').isVisible(), false);
+    assert.equal(await page.locator('#fur-tempo-label').isVisible(), false);
     assert.equal(await page.locator('#ram-label').isVisible(), true);
     assert.equal(await page.locator('#optimize-label').isVisible(), true);
     await page.locator('#duration').selectOption('10');

@@ -88,6 +88,16 @@ emit raw DSP pitch notes instead (for direct register values):
 build/spc2vgm song.spc -o converted/song-raw.fur --fur-notes raw
 ```
 
+By default, Fur output attempts to estimate the song's tempo from the key-on
+lattice and aligns the tracker row grid to that tempo (with a fallback to the
+original 60.0988 Hz frame grid when no confident lattice is found). Override it
+with a quarter-note BPM or force the legacy frame grid:
+```sh
+build/spc2vgm song.spc -o converted/song-170.fur --tempo 170
+build/spc2vgm song.spc -o converted/song-frame.fur --tempo frame
+```
+The estimated/selected grid is printed in the `wrote ...` summary.
+
 Use `--format fur|vgm` to select the output explicitly. Fur is the default;
 VGM retains the OPL4 approximation:
 
@@ -107,7 +117,8 @@ to disk. `--wav` accepts a single SPC and cannot be combined with batch, debug
 mode, or `--format fur`. Other VGM-only options (`--manifest`,
 `--manifest-output`, `--opl4-ram-kib`, `--playback-gain-db`,
 `--hardware-gain-db`, `--minimum-tl`, `--solo-voice`, `--prune-samples`, and
-`--debug`) are rejected when `--format fur` is selected.
+`--debug`) are rejected when `--format fur` is selected. Conversely,
+`--fur-notes` and `--tempo` are rejected when `--format vgm` is selected.
 
 Convert every SPC in a directory:
 
@@ -176,6 +187,7 @@ Useful playback controls:
 ```text
 --format fur|vgm
 --fur-notes normal|raw
+--tempo auto|frame|BPM
 --playback SECONDS
 --fallback-seconds SECONDS
 --no-loop-detect
@@ -305,8 +317,11 @@ Use `--playback SECONDS` to limit the debug render duration.
 
 ## Current approximations
 
-- Furnace output quantizes traced DSP writes to a 60.0988 Hz row grid (NTSC
-  frame timing). SPC captures do not include DSP sample positions or echo RAM
+- Fur tempo alignment (`--tempo auto|frame|BPM`, default `auto`) estimates a
+  row grid from key-on spacing and phase coherence, falling back to the
+  original 60.0988 Hz frame grid if the estimate is not confident. Furnace
+  rows are always fixed-duration; sub-frame timing is quantized to the chosen
+  row grid. SPC captures do not include DSP sample positions or echo RAM
   history, so voices active at capture restart from the start of their sample;
   runtime `ESA` relocations and FLG soft-reset/mute bits are not represented.
 - Furnace notes use standard tracker note values with `E5xx` fine pitch offsets
@@ -314,8 +329,11 @@ Use `--playback SECONDS` to limit the debug render duration.
   to it; a note cell whose eight effect columns are already occupied falls back
   to a raw DSP pitch note. Use `--fur-notes raw` (or the web "Raw pitch" Fur
   notes option) to force raw DSP pitches for every note.
-- SNES instrument envelopes are captured into instruments at key-on. Fast
-  gain-silence writes (direct gain 0 or gain decrease rates 24–31) become
+- SNES instruments are grouped into normalized sample + envelope-shape bases
+  rather than one instrument per gain value. Direct-gain changes are folded
+  into output panning effects (so they survive Furnace's instrument reload on
+  note-on), while ADSR/gain-mode differences use column effects where safe.
+  Fast gain-silence writes (direct gain 0 or gain decrease rates 24–31) become
   tracker note-offs; other runtime gain-mode changes restore the instrument
   envelope on same-instrument retriggers so they do not cut subsequent notes.
 - VGM output approximates SNES DSP behavior through OPL4.
@@ -337,7 +355,8 @@ Use `--playback SECONDS` to limit the debug render duration.
 
 The `web/` interface converts a local RSN archive (or individual SPC files) into
 an ordinary ZIP of Furnace `.fur` files by default, or OPL4 `.vgm` files when
-the OPL4 output format is selected. All extraction, conversion, optional
+the OPL4 output format is selected. The Fur controls also include tempo
+alignment (`auto`, `frame`, or a manual BPM). All extraction, conversion, optional
 `vgm_cmp` optimization for VGM, and ZIP creation happen in the browser. No
 music files are uploaded. This is not the image-dependent VGMRips packager.
 

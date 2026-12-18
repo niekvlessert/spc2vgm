@@ -55,6 +55,19 @@ async function main() {
         const actualRaw = Buffer.from(rawMod.FS.readFile('/output/test.fur'));
         assert.deepEqual(actualRaw, expectedRaw, 'native / WASM raw Fur bytes differ');
         console.log('tone: normal and raw Fur modes native/WASM identical');
+
+        const tempoOutput = path.join(temporary, `${name}-tempo.fur`);
+        const tempoArgs = ['--playback', '3', '--tempo', '140'];
+        const tempoNative = spawnSync(native, [input, '-o', tempoOutput, ...tempoArgs], { encoding: 'utf8' });
+        assert.equal(tempoNative.status, 0, tempoNative.stdout + tempoNative.stderr);
+        const expectedTempo = fs.readFileSync(tempoOutput);
+        const tempoLogs = [];
+        const tempoMod = await create({ noInitialRun: true, print: line => tempoLogs.push(line), printErr: line => tempoLogs.push(line) });
+        tempoMod.FS.mkdir('/input'); tempoMod.FS.mkdir('/output'); tempoMod.FS.writeFile('/input/test.spc', bytes);
+        assert.equal(tempoMod.callMain(['/input/test.spc', '-o', '/output/test.fur', ...tempoArgs]), 0, tempoLogs.join('\n'));
+        const actualTempo = Buffer.from(tempoMod.FS.readFile('/output/test.fur'));
+        assert.deepEqual(actualTempo, expectedTempo, 'native / WASM timed Fur bytes differ');
+        console.log('tone: manual tempo Fur native/WASM identical');
       }
 
       // Explicit VGM mode retains the OPL4 pipeline and libvgm-compatible header.
