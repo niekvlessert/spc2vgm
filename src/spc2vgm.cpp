@@ -28,6 +28,7 @@
 #include "player/vgmplayer.hpp"
 #include "utils/MemoryLoader.h"
 #include "fur_writer.h"
+#include "fur_notes.h"
 
 namespace fs = std::filesystem;
 using Bytes = std::vector<uint8_t>;
@@ -76,6 +77,7 @@ static unsigned default_jobs() {
 }
 
 enum class OutputFormat { Fur, Vgm };
+enum class FurNoteMode { Normal, Raw };
 
 struct Options {
 	fs::path input, output, manifest, batch, batch_output, manifest_output;
@@ -84,6 +86,7 @@ struct Options {
 	int minimum_tl = 8, max_samples = 128, solo_voice = -1, jobs = default_jobs();
 	uint32_t opl4_ram_size = OPL4_DEFAULT_RAM_SIZE;
 	OutputFormat format = OutputFormat::Fur;
+	FurNoteMode fur_notes = FurNoteMode::Normal;
 	std::vector<std::string> explicit_options;
 	bool auto_playback = false, no_loop_detect = false, header_gain_set = false, debug = false, wav = false, prune_samples = false;
 };
@@ -1068,6 +1071,19 @@ static void convert_fur(const fs::path& in, const fs::path& out, const Options& 
 	std::array<uint8_t, 8> emitted_invert{}, emitted_fir{};
 	std::array<bool, 8> emitted_noise{}, emitted_echo_bit{}, emitted_mod{};
 	std::array<FurEnvState, 8> cur_env{};
+	struct FurNormalNoteRef { FurCell* cell; int sample; };
+	std::array<int, 8> voice_sample{};
+	voice_sample.fill(-1);
+	std::vector<FurNormalNoteRef> normal_note_refs;
+	std::map<int, std::vector<uint32_t>> normal_pitches;
+	auto emit_note_cell = [&](FurCell& cell, uint32_t pitch, int sample_idx) {
+		cell.note = FurNoteKind::Raw;
+		cell.rawFreq = pitch;
+		if (opt.fur_notes == FurNoteMode::Normal) {
+			normal_note_refs.push_back({&cell, sample_idx});
+			if (sample_idx >= 0) normal_pitches[sample_idx].push_back(pitch);
+		}
+	};
 	bool emitted_echo_on = false;
 	uint8_t emitted_delay = 0, emitted_echo_l = 0, emitted_echo_r = 0, emitted_feedback = 0;
 	uint8_t emitted_noise_freq = 0, emitted_dry_l = 0, emitted_dry_r = 0;
@@ -1258,9 +1274,9 @@ static void convert_fur(const fs::path& in, const fs::path& out, const Options& 
 			FurInstrumentData ins = instrument_from_regs(v, sample_idx);
 			const int ins_idx = add_instrument(ins);
 			FurCell& cell = cell_at_row(r, v);
-			cell.note = FurNoteKind::Raw;
-			cell.rawFreq = uint32_t(pitch);
+			emit_note_cell(cell, uint32_t(pitch), int(sample_idx));
 			cell.instrument = ins_idx;
+			voice_sample[v] = int(sample_idx);
 			if (legato[v]) {
 				set_local(v, 0xea, 0x00);
 				legato[v] = false;
@@ -1294,9 +1310,9 @@ static void convert_fur(const fs::path& in, const fs::path& out, const Options& 
 				}
 				const int ins_idx = add_instrument(ins);
 				FurCell& cell = cell_at_row(r, v);
-				cell.note = FurNoteKind::Raw;
-				cell.rawFreq = uint32_t(pitch);
+				emit_note_cell(cell, uint32_t(pitch), int(sample_idx));
 				cell.instrument = ins_idx;
+				voice_sample[v] = int(sample_idx);
 				sounding[v] = true;
 				last_pitch[v] = pitch;
 				initial_direct[v] = direct_mode;
@@ -1323,8 +1339,7 @@ static void convert_fur(const fs::path& in, const fs::path& out, const Options& 
 			}
 			if (sounding[v] && pitch != last_pitch[v]) {
 				FurCell& cell = cell_at_row(r, v);
-				cell.note = FurNoteKind::Raw;
-				cell.rawFreq = uint32_t(pitch);
+				emit_note_cell(cell, uint32_t(pitch), voice_sample[v]);
 				cell.instrument = -1;
 				if (!legato[v]) {
 					set_local(v, 0xea, 0x01);
@@ -1452,6 +1467,29 @@ static void convert_fur(const fs::path& in, const fs::path& out, const Options& 
 	}
 	if (!got_row0) throw std::runtime_error("Fur conversion produced no initial row");
 
+	if (opt.fur_notes == FurNoteMode::Normal) {
+		std::map<int, uint32_t> calibrated;
+		for (const auto& entry : normal_pitches) {
+			const int sample_idx = entry.first;
+			if (sample_idx < 0 || sample_idx >= int(song.samples.size())) continue;
+			const uint32_t center = fur_notes::calibrate_center_rate(entry.second);
+			song.samples[size_t(sample_idx)].centerRate = center;
+			calibrated[sample_idx] = center;
+		}
+		for (const FurNormalNoteRef& ref : normal_note_refs) {
+			FurCell& cell = *ref.cell;
+			if (cell.note != FurNoteKind::Raw) continue;
+			uint32_t center = 32000;
+			auto it = calibrated.find(ref.sample);
+			if (it != calibrated.end()) center = it->second;
+			const int note = fur_notes::choose_normal_note(cell.rawFreq, center);
+			if (note >= 0) {
+				cell.note = FurNoteKind::Normal;
+				cell.noteValue = uint8_t(note);
+			}
+		}
+	}
+
 	auto add_control_effect = [&](int64_t row, uint8_t code, uint8_t value) {
 		const auto loc = row_loc[size_t(row)];
 		int best = -1;
@@ -1557,7 +1595,7 @@ static void debug_export(const fs::path& input, const Options& opt)
 	}
 }
 static void usage(const char* n) {
-	std::cerr << "usage: " << n << " input.spc [-o output.fur] [--format fur|vgm] [--creator NAME] [--playback SECONDS] [--fallback-seconds N] [--max-samples N] [--auto-playback] [--no-loop-detect] [--jobs N]\n"
+	std::cerr << "usage: " << n << " input.spc [-o output.fur] [--format fur|vgm] [--fur-notes normal|raw] [--creator NAME] [--playback SECONDS] [--fallback-seconds N] [--max-samples N] [--auto-playback] [--no-loop-detect] [--jobs N]\n"
 		<< "       " << n << " --batch DIR [--format fur|vgm] [--batch-output DIR] [--creator NAME] [--jobs N]\n"
 		<< "       " << n << " --format vgm input.spc [-o output.vgm] [--wav] [--manifest file.csv] [--auto-playback] [--prune-samples] [--opl4-ram-kib N] [--playback-gain-db N] [--hardware-gain-db N] [--minimum-tl N] [--solo-voice N] [--jobs N]\n"
 		<< "       " << n << " --debug input.spc [--playback SECONDS] [--prune-samples] [--opl4-ram-kib N] [--jobs N]\n"
@@ -1579,6 +1617,13 @@ static Options parse(int ac, char** av) {
 			if (f == "fur") o.format = OutputFormat::Fur;
 			else if (f == "vgm") o.format = OutputFormat::Vgm;
 			else throw std::runtime_error("--format must be fur or vgm");
+		}
+		else if (a == "--fur-notes") {
+			mark();
+			const std::string m = value();
+			if (m == "normal") o.fur_notes = FurNoteMode::Normal;
+			else if (m == "raw") o.fur_notes = FurNoteMode::Raw;
+			else throw std::runtime_error("--fur-notes must be normal or raw");
 		}
 		else if (a == "--manifest") { mark(); o.manifest = value(); }
 		else if (a == "--batch") { mark(); o.batch = value(); }
@@ -1620,6 +1665,8 @@ static Options parse(int ac, char** av) {
 		for (const char* opt : vgm_only)
 			if (std::find(o.explicit_options.begin(), o.explicit_options.end(), opt) != o.explicit_options.end())
 				throw std::runtime_error(std::string("--format fur cannot be used with ") + opt);
+	} else if (std::find(o.explicit_options.begin(), o.explicit_options.end(), "--fur-notes") != o.explicit_options.end()) {
+		throw std::runtime_error("--format vgm cannot be used with --fur-notes");
 	}
 	return o;
 }

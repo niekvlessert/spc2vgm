@@ -79,6 +79,14 @@ Convert one SPC to a Furnace module (the default output format):
 build/spc2vgm song.spc -o converted/song.fur
 ```
 
+Fur output uses standard tracker notes where possible by default, with each
+sample's tuning calibrated from the pitches assigned to it. Use `--fur-notes
+raw` to emit raw DSP pitch notes instead (for exact non-semitone pitches or when
+preferring direct register values):
+```sh
+build/spc2vgm song.spc -o converted/song-raw.fur --fur-notes raw
+```
+
 Use `--format fur|vgm` to select the output explicitly. Fur is the default;
 VGM retains the OPL4 approximation:
 
@@ -166,6 +174,7 @@ Useful playback controls:
 
 ```text
 --format fur|vgm
+--fur-notes normal|raw
 --playback SECONDS
 --fallback-seconds SECONDS
 --no-loop-detect
@@ -299,6 +308,10 @@ Use `--playback SECONDS` to limit the debug render duration.
   frame timing). SPC captures do not include DSP sample positions or echo RAM
   history, so voices active at capture restart from the start of their sample;
   runtime `ESA` relocations and FLG soft-reset/mute bits are not represented.
+- Furnace notes use standard tracker note values by default. Each sample's
+  center rate is calibrated from the pitches assigned to it, and notes too far
+  from a semitone fall back to raw DSP pitch. Use `--fur-notes raw` (or the web
+  "Raw pitch" Fur notes option) to force raw DSP pitches for every note.
 - VGM output approximates SNES DSP behavior through OPL4.
 - SNES echo and FIR filtering cannot be reproduced exactly by OPL4.
 - Echo uses stereo `EVOL`, `EDL`, feedback, echo-write-disable state, and a
@@ -349,8 +362,9 @@ and releases each native heap before the next track. It does not require
 SharedArrayBuffer or custom cross-origin-isolation headers. Native CLI builds
 retain their existing multithreaded batch processing.
 
-Browser output defaults to Furnace `.fur` with automatic duration; the OPL4 RAM
-and `vgm_cmp` controls appear only when OPL4 `.vgm` output is selected. VGM mode
+Browser output defaults to Furnace `.fur` with automatic duration and normal
+tracker notes; a Fur notes selector switches between normal and raw pitch. The
+OPL4 RAM and `vgm_cmp` controls appear only when OPL4 `.vgm` output is selected. VGM mode
 matches the soundtrack helper: automatic duration and volume matching, sample
 pruning, 256 KiB target sample RAM, and optional `vgm_cmp` optimization enabled.
 Track-length overrides are available for quick tests. Increasing RAM requires

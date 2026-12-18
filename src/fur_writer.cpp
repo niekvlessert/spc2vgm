@@ -106,6 +106,8 @@ std::vector<uint8_t> write_fur(const FurModule& song) {
 					throw std::runtime_error("Fur cell references an invalid instrument");
 				if (cell.note == FurNoteKind::Raw && cell.rawFreq == 0)
 					throw std::runtime_error("Fur raw note has zero frequency");
+				if (cell.note == FurNoteKind::Normal && cell.noteValue >= 180)
+					throw std::runtime_error("Fur normal note value must be below 180");
 				if (cell.note == FurNoteKind::None && cell.instrument >= 0)
 					throw std::runtime_error("Fur cell has an instrument without a note");
 			}
@@ -122,6 +124,8 @@ std::vector<uint8_t> write_fur(const FurModule& song) {
 			throw std::runtime_error("Fur BRR sample is too long");
 		if (sample.loop && sample.loopStart >= sample.samples)
 			throw std::runtime_error("Fur sample loop start is outside the sample");
+		if (sample.centerRate == 0)
+			throw std::runtime_error("Fur sample center rate must be positive");
 	}
 	for (const auto& ins : song.instruments) {
 		if (ins.sample >= song.samples.size())
@@ -295,8 +299,8 @@ std::vector<uint8_t> write_fur(const FurModule& song) {
 		const size_t size_off = b.begin_block("SMP2");
 		b.strz(s.name);
 		b.u32(s.samples);
-		b.u32(32000);
-		b.u32(32000);
+		b.u32(s.centerRate);
+		b.u32(s.centerRate);
 		b.u8(SAMPLE_DEPTH_BRR);
 		b.u8(0); // loop mode forward
 		b.u8(0); // BRR emphasis
@@ -347,6 +351,8 @@ std::vector<uint8_t> write_fur(const FurModule& song) {
 						payload.push_back(183);
 						const uint32_t freq = cell.rawFreq & 0x3fffffff;
 						for (int i = 0; i < 4; ++i) payload.push_back(uint8_t(freq >> (i * 8)));
+					} else if (cell.note == FurNoteKind::Normal) {
+						payload.push_back(cell.noteValue);
 					} else {
 						payload.push_back(180);
 					}

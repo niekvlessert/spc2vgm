@@ -23,7 +23,13 @@ self.onmessage = async ({ data }) => {
       mod.FS.writeFile(inputPath, new Uint8Array(data.bytes));
       const ext = format === 'fur' ? 'fur' : 'vgm';
       const args = [inputPath, '-o', `/output/track.${ext}`, '--format', format, '--jobs', '1', '--creator', data.creator || 'spc2vgm'];
-      if (format === 'vgm') args.push('--auto-playback', '--prune-samples', '--opl4-ram-kib', String(data.ram ?? 256));
+      if (format === 'fur') {
+        const furNotes = data.furNotes || 'normal';
+        if (furNotes !== 'normal' && furNotes !== 'raw') throw new Error(`Unknown Fur note mode: ${furNotes}`);
+        args.push('--fur-notes', furNotes);
+      } else {
+        args.push('--auto-playback', '--prune-samples', '--opl4-ram-kib', String(data.ram ?? 256));
+      }
       if (data.seconds) args.push('--playback', String(data.seconds));
       const code = mod.callMain(args);
       if (code !== 0) throw new Error(logs.slice(-4).join('\n') || `Conversion failed (${code})`);

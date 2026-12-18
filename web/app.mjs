@@ -5,15 +5,17 @@ let selected = [], busy = false, currentWorker = null, rejectWorker = null, run 
 const log = line => { $('log').textContent = ($('log').textContent + line + '\n').slice(-32000); };
 function syncFormat() {
   const fur = $('format').value !== 'vgm';
+  $('fur-notes-label').hidden = !fur;
   $('ram-label').hidden = fur;
   $('optimize-label').hidden = fur;
+  $('fur-notes').disabled = busy || !fur;
   $('ram').disabled = busy || fur;
   $('optimize').disabled = busy || fur;
   $('download').textContent = fur ? 'Download Fur ZIP ↓' : 'Download VGM ZIP ↓';
 }
 function setBusy(value) {
   busy = value;
-  for (const id of ['files', 'format', 'duration', 'creator']) $(id).disabled = value;
+  for (const id of ['files', 'format', 'fur-notes', 'duration', 'creator']) $(id).disabled = value;
   syncFormat();
   $('convert').disabled = value || !selected.length; $('cancel').hidden = !value;
 }
@@ -78,12 +80,14 @@ $('convert').addEventListener('click', async () => {
   if (busy || !selected.length) return;
   const id = ++run, files = [...selected];
   const format = $('format').value === 'vgm' ? 'vgm' : 'fur';
+  const furNotes = $('fur-notes').value === 'raw' ? 'raw' : 'normal';
   const ram = Number($('ram').value), seconds = Number($('duration').value), creator = $('creator').value.trim(), optimize = format === 'vgm' && $('optimize').checked;
   const active = () => { if (run !== id) throw new DOMException('Cancelled', 'AbortError'); };
   setBusy(true); clearDownload(); $('tracks').replaceChildren(); $('log').textContent = '';
   $('progress').hidden = false; $('progress').value = 0; $('progress').max = 1;
   const report = [`spc2vgm browser conversion`, `Source: ${files.map(file => file.name).join(', ')}`, `Output: ${format === 'vgm' ? 'OPL4 .vgm' : 'Furnace .fur'}`, `Playback: ${seconds || 'automatic'} seconds`];
   if (format === 'vgm') report.push(`OPL4 RAM: ${ram} KiB`, 'Sample pruning: enabled', `vgm_cmp: ${optimize ? 'enabled' : 'disabled'}`);
+  else report.push(`Fur notes: ${furNotes === 'raw' ? 'raw pitch (DSP register)' : 'normal tracker notes where possible'}`);
   report.push('');
   try {
     let tracks;
@@ -110,6 +114,7 @@ $('convert').addEventListener('click', async () => {
       try {
         const payload = { type: 'convert', name: safeName(track.name), bytes: track.bytes, format, seconds, creator };
         if (format === 'vgm') { payload.ram = ram; payload.optimize = optimize; }
+        else payload.furNotes = furNotes;
         result = await operation(payload, [track.bytes]); active();
       } catch (error) {
         active(); failed++; rows[index].textContent = 'Failed'; report.push(`FAILED ${track.name}: ${error.message}`); log(error.message);

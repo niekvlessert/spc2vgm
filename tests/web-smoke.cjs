@@ -41,6 +41,22 @@ async function main() {
       assert.deepEqual(actualFur, expectedFur, `${name}: native / WASM Fur bytes differ`);
       console.log(`${name}: native and WebAssembly Fur identical (${actualFur.length} bytes)`);
 
+      if (name === 'tone') {
+        const rawOutput = path.join(temporary, `${name}-raw.fur`);
+        const rawArgs = ['--playback', '3', '--fur-notes', 'raw'];
+        const rawNative = spawnSync(native, [input, '-o', rawOutput, ...rawArgs], { encoding: 'utf8' });
+        assert.equal(rawNative.status, 0, rawNative.stdout + rawNative.stderr);
+        const expectedRaw = fs.readFileSync(rawOutput);
+        assert.notDeepEqual(expectedRaw, expectedFur, 'raw and normal Fur modes should differ');
+        const rawLogs = [];
+        const rawMod = await create({ noInitialRun: true, print: line => rawLogs.push(line), printErr: line => rawLogs.push(line) });
+        rawMod.FS.mkdir('/input'); rawMod.FS.mkdir('/output'); rawMod.FS.writeFile('/input/test.spc', bytes);
+        assert.equal(rawMod.callMain(['/input/test.spc', '-o', '/output/test.fur', ...rawArgs]), 0, rawLogs.join('\n'));
+        const actualRaw = Buffer.from(rawMod.FS.readFile('/output/test.fur'));
+        assert.deepEqual(actualRaw, expectedRaw, 'native / WASM raw Fur bytes differ');
+        console.log('tone: normal and raw Fur modes native/WASM identical');
+      }
+
       // Explicit VGM mode retains the OPL4 pipeline and libvgm-compatible header.
       const vgmOutput = path.join(temporary, `${name}.vgm`);
       const vgmArgs = ['--format', 'vgm', '--auto-playback', '--prune-samples', '--jobs', '1', '--playback', '3'];

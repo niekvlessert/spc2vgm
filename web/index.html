@@ -15,6 +15,7 @@
 <div id="selection" class="selection" aria-live="polite">No soundtrack selected</div>
 <div class="settings">
 <label>Output<select id="format"><option value="fur" selected>Furnace .fur</option><option value="vgm">OPL4 .vgm</option></select></label>
+<label id="fur-notes-label">Fur notes<select id="fur-notes"><option value="normal" selected>Normal tracker notes</option><option value="raw">Raw pitch (DSP)</option></select></label>
 <label id="ram-label" hidden>OPL4 sample RAM<select id="ram" disabled><option value="128">128 KiB</option><option value="256" selected>256 KiB · default</option><option value="512">512 KiB</option><option value="1024">1 MiB</option><option value="2048">2 MiB</option></select></label>
 <label>Track length<select id="duration"><option value="0">Automatic · metadata & loops</option><option value="10">10 seconds · quick test</option><option value="60">60 seconds</option><option value="120">120 seconds</option><option value="180">180 seconds</option></select></label>
 <label>Creator<input id="creator" type="text" maxlength="120" value="spc2vgm" autocomplete="off"></label>
