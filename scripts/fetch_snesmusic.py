@@ -202,6 +202,8 @@ def main() -> int:
     converter = find_program("spc2vgm")
     conversion = [
         converter,
+        "--format",
+        "vgm",
         "--batch",
         spc_directory,
         "--batch-output",
