@@ -73,7 +73,7 @@ else()
     target_compile_options(snes_spc PRIVATE "-include${CMAKE_CURRENT_SOURCE_DIR}/src/spc_trace_hook.h")
 endif()
 
-add_executable(spc2vgm src/spc2vgm.cpp)
+add_executable(spc2vgm src/spc2vgm.cpp src/fur_writer.cpp)
 target_link_libraries(spc2vgm PRIVATE snes_spc vgm-player vgm-emu vgm-utils)
 target_compile_definitions(spc2vgm PRIVATE SPC2VGM_VERSION="${PROJECT_VERSION}")
 

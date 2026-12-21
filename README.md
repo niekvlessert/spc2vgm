@@ -1,14 +1,17 @@
 # spc2vgm
 
-`spc2vgm` converts SNES SPC music into YMF278B/OPL4 VGM playback files. It
-extracts and decodes the SPC's BRR samples, loads them into OPL4 RAM, and
-translates traced SNES DSP events into OPL4 register writes.
+`spc2vgm` converts SNES SPC music directly into Furnace `.fur` modules targeting
+the native SNES S-DSP chip by default, or into YMF278B/OPL4 `.vgm` files with
+`--format vgm`. The Fur path preserves raw BRR samples, SNES DSP effects, and
+song structure; the VGM path extracts and decodes BRR samples, loads them into
+OPL4 RAM, and translates traced DSP events into OPL4 register writes.
 
-The conversion is approximate because OPL4 cannot reproduce every SNES DSP
+VGM conversion is approximate because OPL4 cannot reproduce every SNES DSP
 feature exactly, but the generated files use the original instrument samples
-and preserve song timing and detected loop points.
+and preserve song timing and detected loop points. Furnace `.fur` output
+targets the native SNES S-DSP chip instead.
 
-Each conversion collects original-SPC audio statistics during tracing and
+Each VGM conversion collects original-SPC audio statistics during tracing and
 renders a provisional VGM, then sets a per-track VGM gain so their full-track
 stereo RMS levels match. VGM header gain has approximately 0.188 dB
 resolution, so the result is the closest representable unclipped match.
@@ -24,6 +27,31 @@ cmake --build build
 
 The build creates `spc2vgm`, `spc_trace`, `spc_render`, bundled `vgm_cmp`, and
 the RSN archive extractor `unarr_extract` in `build/`.
+
+### Windows
+
+The native build requires zlib, which is provided through vcpkg's
+`x64-windows-static` triplet (the same setup the CI uses). A standalone vcpkg
+checkout is required; the copy of vcpkg bundled with Visual Studio runs in
+manifest mode only and cannot install packages this way.
+
+The simplest option is `scripts\build_windows.cmd`, which locates vcpkg
+(`VCPKG_ROOT`, `%USERPROFILE%\vcpkg`, or `C:\vcpkg`), installs zlib if needed,
+and configures and builds:
+
+```bat
+scripts\build_windows.cmd
+```
+
+To set it up by hand instead:
+
+```bat
+git clone https://github.com/microsoft/vcpkg.git C:\vcpkg
+C:\vcpkg\bootstrap-vcpkg.bat -disableMetrics
+C:\vcpkg\vcpkg.exe install zlib:x64-windows-static
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_TOOLCHAIN_FILE=C:/vcpkg/scripts/buildsystems/vcpkg.cmake -DVCPKG_TARGET_TRIPLET=x64-windows-static
+cmake --build build --config Release --parallel
+```
 
 Install a complete package tree containing the executables, scripts,
 documentation, and third-party notices:
@@ -45,45 +73,76 @@ scripts cannot run.
 
 ## Usage
 
-Convert one SPC:
+Convert one SPC to a Furnace module (the default output format):
 
 ```sh
-build/spc2vgm song.spc --auto-playback -o converted/song.vgm
+build/spc2vgm song.spc -o converted/song.fur
 ```
 
-Add `--wav` to also render the resulting calibrated VGM into the current
-working directory:
+Fur output uses standard tracker notes by default, with each sample's tuning
+calibrated from the pitches assigned to it. Any remaining fine pitch offset is
+written with Furnace's `E5xx` pitch effect on the note cell (normally no effect
+is needed when the pitch matches a semitone exactly). Use `--fur-notes raw` to
+emit raw DSP pitch notes instead (for direct register values):
+```sh
+build/spc2vgm song.spc -o converted/song-raw.fur --fur-notes raw
+```
+
+By default, Fur output attempts to estimate the song's tempo from the key-on
+lattice and aligns the tracker row grid to that tempo (with a fallback to the
+original 60.0988 Hz frame grid when no confident lattice is found). Override it
+with a quarter-note BPM or force the legacy frame grid:
+```sh
+build/spc2vgm song.spc -o converted/song-170.fur --tempo 170
+build/spc2vgm song.spc -o converted/song-frame.fur --tempo frame
+```
+The estimated/selected grid is printed in the `wrote ...` summary.
+
+Use `--format fur|vgm` to select the output explicitly. Fur is the default;
+VGM retains the OPL4 approximation:
 
 ```sh
-build/spc2vgm song.spc --auto-playback --wav -o converted/song.vgm
+build/spc2vgm --format vgm song.spc --auto-playback -o converted/song.vgm
+```
+
+Add `--wav` with `--format vgm` to also render the resulting calibrated VGM
+into the current working directory:
+
+```sh
+build/spc2vgm --format vgm song.spc --auto-playback --wav -o converted/song.vgm
 ```
 
 This writes `./song.wav`. The WAV is rendered from the exact VGM bytes written
-to disk. `--wav` accepts a single SPC and cannot be combined with batch or
-debug mode.
+to disk. `--wav` accepts a single SPC and cannot be combined with batch, debug
+mode, or `--format fur`. Other VGM-only options (`--manifest`,
+`--manifest-output`, `--opl4-ram-kib`, `--playback-gain-db`,
+`--hardware-gain-db`, `--minimum-tl`, `--solo-voice`, `--prune-samples`, and
+`--debug`) are rejected when `--format fur` is selected. Conversely,
+`--fur-notes` and `--tempo` are rejected when `--format vgm` is selected.
 
 Convert every SPC in a directory:
 
 ```sh
-build/spc2vgm --batch music --auto-playback
+build/spc2vgm --batch music
 ```
 
 Batch conversion uses all detected host CPU cores by default. Use `--jobs N`
 to set the maximum number of concurrent conversions, or `--jobs 1` for
 sequential conversion.
 
-Without `--batch-output`, batch conversion writes into a `vgm` directory one
-level below the input directory:
+Without `--batch-output`, batch conversion writes into a `fur` directory (or
+`vgm` with `--format vgm`) one level below the input directory:
 
 ```text
 music/song.spc
-music/vgm/song.vgm
+music/fur/song.fur
 ```
 
-Output filenames always use the original SPC stem with a `.vgm` extension.
-Use `--batch-output DIR` to override the default `INPUT/vgm` directory.
+Output filenames use the original SPC stem with a `.fur` extension by default,
+or `.vgm` with `--format vgm`. Use `--batch-output DIR` to override the default
+directory.
 
-Generated VGMs contain a GD3 metadata block. Track title, game name, and music
+VGM files contain a GD3 metadata block. Track title, game name, and music
 author are copied from the SPC's ID666 metadata when available; the title
 falls back to the SPC filename. The original system is identified as
 `Super Nintendo Entertainment System`, and notes record that the file was
@@ -119,24 +178,26 @@ VGMs, screenshot, and final ZIP. `--download-only` stops after downloading and
 extracting the SPCs. `--profile URL` bypasses search and converts a specific
 SNESmusic profile.
 
-Manifests are not written by default. Use `--manifest FILE` for a single
-conversion or `--manifest-output DIR` for batch manifests. Batch manifest
-filenames use the original stem with a `.csv` extension.
+Manifests are not written by default. In VGM mode, use `--manifest FILE` for a
+single conversion or `--manifest-output DIR` for batch manifests. Batch
+manifest filenames use the original stem with a `.csv` extension.
 
 Useful playback controls:
 
 ```text
+--format fur|vgm
+--fur-notes normal|raw
+--tempo auto|frame|BPM
 --playback SECONDS
 --fallback-seconds SECONDS
 --no-loop-detect
---playback-gain-db DB
---hardware-gain-db DB
---minimum-tl VALUE
---solo-voice 0..7
---prune-samples
---opl4-ram-kib N
+--max-samples N
 --jobs N
 ```
+
+VGM mode additionally accepts `--playback-gain-db DB`, `--hardware-gain-db DB`,
+`--minimum-tl VALUE`, `--solo-voice 0..7`, `--prune-samples`, and
+`--opl4-ram-kib N`.
 
 `--auto-playback` uses SPC timing metadata and detected musical loops. Batch
 conversion enables the same timed playback behavior by default.
@@ -223,12 +284,13 @@ volumes, envelopes, noise, pitch modulation, and echo configuration.
 
 `spc_render` renders the original SPC to WAV using the bundled SNES SPC
 emulator. Its optional final argument solos one DSP voice from `0` through `7`,
-which makes it easier to compare individual voices with `spc2vgm --solo-voice`.
+which makes it easier to compare individual voices with `spc2vgm --format vgm --solo-voice`.
 
-The converter can export all eight original and converted voices in one step:
+The converter can export all eight original and converted OPL4 voices in one
+step (VGM mode):
 
 ```sh
-build/spc2vgm --debug song.spc
+build/spc2vgm --format vgm --debug song.spc
 ```
 
 This single-SPC mode writes comparison and routing-isolation WAV files into
@@ -255,6 +317,26 @@ Use `--playback SECONDS` to limit the debug render duration.
 
 ## Current approximations
 
+- Fur tempo alignment (`--tempo auto|frame|BPM`, default `auto`) estimates a
+  row grid from key-on spacing and phase coherence, falling back to the
+  original 60.0988 Hz frame grid if the estimate is not confident. Furnace
+  rows are always fixed-duration; sub-frame timing is quantized to the chosen
+  row grid. SPC captures do not include DSP sample positions or echo RAM
+  history, so voices active at capture restart from the start of their sample;
+  runtime `ESA` relocations and FLG soft-reset/mute bits are not represented.
+- Furnace notes use standard tracker note values with `E5xx` fine pitch offsets
+  by default. Each sample's center rate is calibrated from the pitches assigned
+  to it; a note cell whose eight effect columns are already occupied falls back
+  to a raw DSP pitch note. Use `--fur-notes raw` (or the web "Raw pitch" Fur
+  notes option) to force raw DSP pitches for every note.
+- SNES instruments are grouped into normalized sample + envelope-shape bases
+  rather than one instrument per gain value. Direct-gain changes are folded
+  into output panning effects (so they survive Furnace's instrument reload on
+  note-on), while ADSR/gain-mode differences use column effects where safe.
+  Fast gain-silence writes (direct gain 0 or gain decrease rates 24–31) become
+  tracker note-offs; other runtime gain-mode changes restore the instrument
+  envelope on same-instrument retriggers so they do not cut subsequent notes.
+- VGM output approximates SNES DSP behavior through OPL4.
 - SNES echo and FIR filtering cannot be reproduced exactly by OPL4.
 - Echo uses stereo `EVOL`, `EDL`, feedback, echo-write-disable state, and a
   conservative FIR-response estimate.
@@ -272,8 +354,10 @@ Use `--playback SECONDS` to limit the debug render duration.
 ## Browser converter / GitHub Pages
 
 The `web/` interface converts a local RSN archive (or individual SPC files) into
-an ordinary ZIP of OPL4 VGM files. All extraction, emulation, volume matching,
-optional `vgm_cmp` optimization, and ZIP creation happen in the browser. No
+an ordinary ZIP of Furnace `.fur` files by default, or OPL4 `.vgm` files when
+the OPL4 output format is selected. The Fur controls also include tempo
+alignment (`auto`, `frame`, or a manual BPM). All extraction, conversion, optional
+`vgm_cmp` optimization for VGM, and ZIP creation happen in the browser. No
 music files are uploaded. This is not the image-dependent VGMRips packager.
 
 The web build uses Emscripten **4.0.23**, CMake 3.25+, and the same pinned
@@ -303,11 +387,14 @@ and releases each native heap before the next track. It does not require
 SharedArrayBuffer or custom cross-origin-isolation headers. Native CLI builds
 retain their existing multithreaded batch processing.
 
-Browser defaults match the soundtrack helper: automatic duration and volume
-matching, sample pruning, 256 KiB target sample RAM, and optional `vgm_cmp`
-optimization enabled. Track-length overrides are available for quick tests.
-Increasing RAM requires matching OPL4 hardware. A conversion report in
-the ZIP lists successful and failed tracks; failures do not silently disappear.
+Browser output defaults to Furnace `.fur` with automatic duration and normal
+tracker notes; a Fur notes selector switches between normal and raw pitch. The
+OPL4 RAM and `vgm_cmp` controls appear only when OPL4 `.vgm` output is selected. VGM mode
+matches the soundtrack helper: automatic duration and volume matching, sample
+pruning, 256 KiB target sample RAM, and optional `vgm_cmp` optimization enabled.
+Track-length overrides are available for quick tests. Increasing RAM requires
+matching OPL4 hardware. A conversion report in the ZIP lists successful and
+failed tracks; failures do not silently disappear.
 
 To keep memory bounded, the initial web version accepts 64 MiB of total input,
 at most 2,000 extracted SPCs, 16 MiB per extracted entry, 256 MiB of extracted
